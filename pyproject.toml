@@ -45,6 +45,9 @@ known-first-party = ["custom_components.netz_noe_smartmeter"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
+# respx imports httpx when its plugin loads; loaded before pytest-homeassistant's, Home Assistant
+# can't alias httpx to httpx2 and fails to import. pytest loads plugins in site-packages order.
+addopts = ["-p", "no:respx"]
 
 [tool.coverage.run]
 source = ["custom_components/netz_noe_smartmeter"]
