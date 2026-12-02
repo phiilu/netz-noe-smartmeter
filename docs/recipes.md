@@ -4,7 +4,7 @@ Examples for the Energy dashboard and the peak demand features. Replace `smart_m
 
 The portal publishes a day only after it has ended, so all of this looks back. To be warned before you cause a peak, you need a power sensor that reads the meter live.
 
-The screenshots come from a made-up meter (`demo/`, see [Screenshots](#screenshots)).
+The screenshots come from a made-up meter (`demo/`, see [Adding a recipe](#adding-a-recipe)).
 
 ## Energy dashboard
 
@@ -147,14 +147,10 @@ sequence:
         {% endfor %}
 ```
 
-## Screenshots
+## Adding a recipe
 
-Every YAML block on this page and in the README runs in the tests (`tests/test_docs.py`), against the integration with a simulated portal: the actions are called, the automation gets a new peak, the script posts its table and the dashboard's statistics have the values it plots. An example that stops working fails the build.
+Every YAML block on this page and in the README is a test (`tests/test_docs.py`): it runs against the integration with a simulated portal, so an example that stops working fails the build. The screenshots come from `demo/`, a Home Assistant in Docker whose portal is a made-up family of three or four with electric cooking, about 4,000 kWh a year, no EV.
 
-`demo/screenshots.py` takes the screenshots in `docs/images/` from a Home Assistant in Docker whose portal is `demo/demo_portal.py`: a made-up family of three or four with electric cooking, about 4,000 kWh a year, no EV. The dashboard and the script in the screenshots are the YAML from this page.
-
-```sh
-mise exec -- uv run python demo/screenshots.py
-```
-
-It needs Docker and [agent-browser](https://github.com/vercel-labs/agent-browser), and starts the `demo` service of `docker-compose.yml` on port 8126 with an empty configuration each time.
+1. Add the YAML block here. Write entity IDs as `sensor.smart_meter_…` and statistic IDs as `netz_noe_smartmeter:<meter id lowercased>`; the tests and the demo swap in their own.
+2. Run `mise exec -- uv run pytest tests/test_docs.py`. Actions, automations, scripts and dashboards run already; a block of another shape fails until `test_example` knows how to run it and what to check.
+3. For a screenshot, add a `Page` in `demo/screenshots.py` and run `mise run screenshots`. It starts the demo from an empty configuration, builds the dashboard and runs the script from the YAML on this page, and saves each page in light and dark mode to `docs/images/`. It needs Docker and [agent-browser](https://github.com/vercel-labs/agent-browser). `mise run demo` starts the demo to click around (http://localhost:8126, login `demo` / `demo`).
