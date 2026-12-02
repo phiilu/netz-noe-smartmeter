@@ -9,6 +9,8 @@ from unittest.mock import AsyncMock, MagicMock
 
 import aiohttp
 import pytest
+from multidict import CIMultiDict, CIMultiDictProxy
+from yarl import URL
 
 from custom_components.netz_noe_smartmeter.api import (
     NetzNoeApi,
@@ -21,6 +23,9 @@ from custom_components.netz_noe_smartmeter.api import (
 )
 
 from .conftest import MOCK_METER_ID
+
+_URL = URL(f"https://smartmeter.netz-noe.at/orchestration/ConsumptionRecord/Day?meterId={MOCK_METER_ID}&day=2025-01-15")
+_REQUEST_INFO = aiohttp.RequestInfo(_URL, "GET", CIMultiDictProxy(CIMultiDict()), _URL)
 
 
 def _mock_response(status: int = 200, json_data: object | None = None, text: str = "") -> AsyncMock:
@@ -387,6 +392,40 @@ class TestGetErrorPaths:
 
         with pytest.raises(NetzNoeApiError, match="Connection error"):
             await api.get_day("m", date(2025, 1, 15))
+
+    @pytest.mark.parametrize(
+        ("error", "message"),
+        [
+            pytest.param(
+                aiohttp.ContentTypeError(
+                    _REQUEST_INFO, (), status=200, message="Attempt to decode JSON with unexpected mimetype: text/html"
+                ),
+                "ContentTypeError 200: Attempt to decode JSON with unexpected mimetype: text/html",
+                id="html_instead_of_json",
+            ),
+            pytest.param(
+                aiohttp.ConnectionTimeoutError(f"Connection timeout to host {_URL}"),
+                "ConnectionTimeoutError",
+                id="connection_timeout",
+            ),
+            pytest.param(
+                aiohttp.ClientConnectorError(
+                    MagicMock(host="smartmeter.netz-noe.at", port=443, ssl=True), OSError(111, "Connection refused")
+                ),
+                "ClientConnectorError: Connection refused",
+                id="connection_refused",
+            ),
+        ],
+    )
+    async def test_connection_error_leaves_out_the_url(
+        self, mock_session: MagicMock, api: NetzNoeApi, error: aiohttp.ClientError, message: str
+    ) -> None:
+        """Test a connection error says what went wrong without the URL, whose query has the meter id."""
+        mock_session.get = MagicMock(side_effect=error)
+
+        with pytest.raises(NetzNoeApiError) as exc_info:
+            await api.get_day(MOCK_METER_ID, date(2025, 1, 15))
+        assert str(exc_info.value) == f"Connection error for ConsumptionRecord/Day: {message}"
 
     async def test_429_raises_rate_limit_error(self, mock_session: MagicMock, api: NetzNoeApi) -> None:
         """Test 429 response raises NetzNoeRateLimitError."""
