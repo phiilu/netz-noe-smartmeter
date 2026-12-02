@@ -11,6 +11,13 @@
 
 > **Disclaimer:** This project is not affiliated with, endorsed by, or connected to EVN AG, Netz Niederösterreich GmbH, or any of their subsidiaries. All product names, trademarks, and registered trademarks are property of their respective owners. Use at your own risk.
 
+<p align="center">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/dashboard-dark.png">
+  <img alt="Peak demand dashboard" src="docs/images/dashboard-light.png">
+</picture>
+</p>
+
 ## What it does
 
 Reads your electricity consumption from the Netz NÖ smart meter portal and makes it available in Home Assistant — including the **Energy Dashboard**. Data is fetched every 6 hours (the portal updates once per day with ~24h delay).
@@ -151,6 +158,8 @@ The values are what the meter measured, not what you are billed for: the regulat
 
 **Energy communities:** the peak is the total consumption, including the community share. That is an assumption; the regulation only lowers the demand charge for local energy communities (Nahebereich), and it is not clear yet how Netz NÖ bills it. If you are in an energy community and your bill or the portal shows a different peak, please say so in [#45](https://github.com/phiilu/netz-noe-smartmeter/issues/45).
 
+More examples, with screenshots: [Recipes](docs/recipes.md).
+
 ## Button
 
 | Button | Description |
@@ -164,6 +173,8 @@ The integration automatically imports 15-minute interval data as hourly statisti
 **Upgrading from 0.1.x:** older versions wrote all meters into one shared `netz_noe_smartmeter:grid_consumption` statistic. One meter keeps that statistic, so a single-meter setup needs no changes: history and Energy Dashboard selection stay as they are. Every other meter gets its own statistic. Since the shared one mixed their data, run the backfill action below once per meter.
 
 If you would rather have the new statistic ID for that meter too: remove its entry, add it again, run the backfill action, reselect the statistic in the Energy Dashboard, and delete the old one under **Developer Tools > Statistics**, where it is listed as no longer provided.
+
+See [Recipes](docs/recipes.md#energy-dashboard) for a screenshot.
 
 ## Backfill historical data
 

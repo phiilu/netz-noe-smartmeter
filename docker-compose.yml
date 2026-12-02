@@ -11,6 +11,24 @@ services:
       - TZ=Europe/Vienna
     restart: "no"
 
+  # The integration on made-up data (demo/), for screenshots: demo/screenshots.py starts it on a fresh
+  # ha-demo-config/. No request goes to the Netz NÖ portal.
+  demo:
+    image: ghcr.io/home-assistant/home-assistant:2026.12.0
+    container_name: ha-demo
+    profiles: [demo]
+    entrypoint: ["python3", "/demo/launch.py"]
+    ports:
+      - "8126:8123"
+    volumes:
+      - ./ha-demo-config:/config
+      - ./custom_components/netz_noe_smartmeter:/config/custom_components/netz_noe_smartmeter:ro
+      - ./demo:/demo:ro
+      - ./tests/fake_portal.py:/demo-portal/fake_portal.py:ro
+    environment:
+      - TZ=Europe/Vienna
+    restart: "no"
+
   # HACS end-to-end: `docker compose --profile hacs up -d hacs`, then install the integration through HACS.
   # HACS only runs before 2026.11, which moved it into the Marketplace, so renovate.json keeps this one on 2026.10.
   hacs:

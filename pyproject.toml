@@ -38,6 +38,7 @@ select = [
 
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["SLF001"]  # Private member access is normal in tests
+"demo/**" = ["T201"]  # The demo scripts report their progress
 
 [tool.ruff.lint.isort]
 known-first-party = ["custom_components.netz_noe_smartmeter"]

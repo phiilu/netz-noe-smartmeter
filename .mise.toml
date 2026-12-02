@@ -1,3 +1,11 @@
 [tools]
 python = "3.14"
 uv = "latest"
+
+[tasks.demo]
+description = "Run Home Assistant with the integration on made-up data on http://localhost:8126 (login demo/demo)"
+run = "docker compose --profile demo up -d demo"
+
+[tasks.screenshots]
+description = "Rebuild the demo from scratch and take the screenshots in docs/images/ (needs Docker and agent-browser)"
+run = "uv run python demo/screenshots.py"
