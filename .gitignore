@@ -85,6 +85,10 @@ dmypy.json
 
 # Local HA dev instance
 ha-dev-config/
+ha-demo-config/
+
+# Blueprints Home Assistant copies when a test sets up automation or script
+tests/testing_config/
 
 # Local agent artifacts
 HANDOFF.md

@@ -3,7 +3,7 @@
   "venv": ".venv",
   "extraPaths": ["custom_components"],
   "pythonVersion": "3.13",
-  "exclude": [".venv", "ha-dev-config", "ha-hacs-config"],
+  "exclude": [".venv", "ha-dev-config", "ha-hacs-config", "ha-demo-config"],
   "typeCheckingMode": "recommended",
   "failOnWarnings": true,
   "reportAny": "error",
@@ -32,6 +32,16 @@
       "reportMissingTypeArgument": "none",
       "reportTypedDictNotRequiredAccess": "none",
       "reportAny": "none"
+    },
+    {
+      "root": "demo",
+      "extraPaths": [".", "custom_components", "tests"],
+      "reportUnknownArgumentType": "none",
+      "reportUnknownMemberType": "none",
+      "reportUnknownVariableType": "none",
+      "reportMissingTypeStubs": "none",
+      "reportAny": "none",
+      "reportExplicitAny": "none"
     }
   ]
 }
