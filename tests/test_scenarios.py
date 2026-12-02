@@ -1,0 +1,423 @@
+"""Scenarios over days, weeks and months, run against the fake portal on a simulated clock."""
+
+from __future__ import annotations
+
+from datetime import date
+from typing import cast
+from unittest.mock import patch
+
+import pytest
+from homeassistant.components.sensor import ATTR_STATE_CLASS
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+from homeassistant.util import dt as dt_util
+
+from custom_components.netz_noe_smartmeter.api import NetzNoeAuthError
+
+from .fake_portal import FakePortal
+from .simulation import Simulation
+
+SERVICES = "custom_components.netz_noe_smartmeter.services"
+
+
+async def test_month_change_keeps_the_completed_month_until_the_new_one_is_published(
+    sim: Simulation, portal: FakePortal
+) -> None:
+    """Test the peak and the consumption switch to the new month in the same poll.
+
+    The portal publishes 1 December on the morning of 2 December. Until then the
+    sensors keep showing November, which is complete by then.
+    """
+    portal.set_demand("2026-11-28 13:00", 2.912)
+    portal.set_demand("2026-12-01 15:30", 1.736)
+
+    await sim.start("2026-11-29 10:00")
+    assert sim.state("monthly_peak_demand") == "2.912"
+    assert sim.state("monthly_peak_demand_time") == "2026-11-28T12:00:00+00:00"
+
+    await sim.run_until("2026-12-02 05:00")
+    assert sim.state("monthly_peak_demand") == "2.912"
+    assert sim.state("monthly_consumption") == "288.628"  # 30 days of 96 slots at 0.1 kWh, one of them 0.728
+
+    await sim.run_until("2026-12-02 12:00")
+    assert sim.state("monthly_peak_demand") == "1.736"
+    assert sim.state("monthly_peak_demand_time") == "2026-12-01T14:30:00+00:00"
+    assert sim.state("monthly_consumption") == "9.934"  # 96 slots at 0.1 kWh, one of them 0.434
+
+
+async def test_one_raw_request_per_poll_covers_the_month(sim: Simulation, portal: FakePortal) -> None:
+    """Test a poll fetches the 15-min data once, from the start of the month or where the statistics end, if earlier."""
+    await sim.start("2026-11-20 10:00")
+    await sim.run_until("2026-12-03 00:00")
+
+    first_of_month, late_in_month, start_of_next = (
+        [request for request in portal.requests_to("raw") if request[1] == date.fromisoformat(end)]
+        for end in ("2026-11-20", "2026-11-30", "2026-12-02")
+    )
+    assert first_of_month == [(date(2026, 11, 1), date(2026, 11, 20))] * 3  # setup at 10:00, polls at 16:00, 22:00
+    assert late_in_month == [(date(2026, 11, 1), date(2026, 11, 30))] * 4  # polls at 04:00, 10:00, 16:00, 22:00
+    # 1 December is published at 06:00 on 2 December, so the poll at 04:00 still has November as newest month
+    assert start_of_next[0] == (date(2026, 11, 1), date(2026, 12, 2))
+    # From then on the newest day is in December, and the statistics end with November
+    assert start_of_next[1:] == [(date(2026, 12, 1), date(2026, 12, 2))] * 3
+
+
+@pytest.mark.parametrize(
+    ("reports_demand", "expected_peak"),
+    [
+        pytest.param(True, "4.1", id="portal_demand"),
+        pytest.param(False, "2.912", id="energy_times_four"),
+    ],
+)
+async def test_peak_is_the_demand_the_portal_reports(
+    sim: Simulation, portal: FakePortal, reports_demand: bool, expected_peak: str
+) -> None:
+    """Test the peak comes from the portal's PeakDemand, and from the energy only if the portal has none."""
+    portal.reports_demand = reports_demand
+    portal.set_demand("2026-11-28 13:00", 2.912)
+    portal.set_metered_demand("2026-11-28 13:00", 4.1)
+
+    await sim.start("2026-11-29 10:00")
+
+    assert sim.state("monthly_peak_demand") == expected_peak
+    assert sim.state("monthly_peak_demand_time") == "2026-11-28T12:00:00+00:00"
+
+
+async def test_failed_raw_request_keeps_the_last_peak(sim: Simulation, portal: FakePortal) -> None:
+    """Test the peak stays at its last value while the 15-min data fails, and catches up once it is back."""
+    portal.set_demand("2026-11-10 18:00", 2.5)
+    portal.set_demand("2026-11-12 19:00", 3.0)
+
+    await sim.start("2026-11-11 10:00")
+    assert sim.state("monthly_peak_demand") == "2.5"
+
+    portal.fail("raw")
+    await sim.run_until("2026-11-14 10:00")
+    assert sim.state("monthly_peak_demand") == "2.5"
+    assert sim.state("daily_consumption") == "9.6"  # the rest of the poll goes on, 13 November is published
+
+    portal.recover("raw")
+    await sim.run_until("2026-11-14 17:00")
+    assert sim.state("monthly_peak_demand") == "3.0"
+    assert sim.state("monthly_peak_demand_time") == "2026-11-12T18:00:00+00:00"
+    assert "unknown" not in sim.history("monthly_peak_demand")
+
+
+async def test_failed_raw_request_drops_the_peak_of_the_month_before(sim: Simulation, portal: FakePortal) -> None:
+    """Test the peak sensors don't show November's peak once December's first day is published without 15-min data."""
+    portal.set_demand("2026-11-28 13:00", 2.912)
+    await sim.start("2026-11-30 10:00")
+    portal.fail("raw")
+    await sim.run_until("2026-12-02 10:00")
+
+    assert sim.state("monthly_consumption") == "9.6"  # December's first day
+    assert sim.state("monthly_peak_demand") == "unknown"
+    assert sim.state("monthly_peak_demand_time") == "unknown"
+
+
+async def test_restart_keeps_the_peak_only_within_its_month(sim: Simulation, portal: FakePortal) -> None:
+    """Test a peak restored after a restart stays while the 15-min data fails, until the next month is published."""
+    portal.set_demand("2026-11-28 13:00", 2.912)
+    await sim.start("2026-11-30 10:00")
+    portal.fail("raw")
+
+    await sim.run_until("2026-12-02 05:00")
+    await sim.restart()
+    assert sim.state("monthly_peak_demand") == "2.912"  # 1 December is published at 06:00
+
+    await sim.run_until("2026-12-02 08:00")
+    await sim.restart()
+    assert sim.state("monthly_peak_demand") == "unknown"
+    assert sim.state("monthly_peak_demand_time") == "unknown"
+
+
+async def test_restart_after_a_month_change_drops_the_peak_of_the_month_before(sim: Simulation) -> None:
+    """Test a peak restored after Home Assistant was down across a month change never shows in the new month."""
+    sim.portal.set_demand("2026-11-28 13:00", 2.912)
+    await sim.start("2026-11-30 10:00")
+    assert sim.state("monthly_peak_demand") == "2.912"
+    before = len(sim.history("monthly_peak_demand"))
+
+    await sim.restart(at="2026-12-03 10:00")
+
+    assert "2.912" not in sim.history("monthly_peak_demand")[before:]
+    assert sim.state("monthly_peak_demand") == "0.4"
+
+
+DEMAND = "netz_noe_smartmeter:at0020000000000000001000000654321_demand"
+
+
+def _local_timestamp(value: str) -> float:
+    """Return the timestamp of a local time, the way statistic rows carry their start."""
+    return dt_util.as_timestamp(f"{value}+01:00")  # Vienna in winter
+
+
+async def test_demand_statistic_has_each_months_and_days_peak(sim: Simulation, portal: FakePortal) -> None:
+    """Test the demand statistic puts every peak in the month and day it was measured in.
+
+    The peak sensor carries November's peak into December until December's first
+    day is published, so its own statistics would give December November's peak.
+    """
+    portal.set_demand("2026-11-28 13:00", 2.912)
+    portal.set_demand("2026-12-01 15:30", 1.736)
+
+    await sim.start("2026-11-29 10:00")
+    await sim.run_until("2026-12-02 12:00")
+
+    months = await sim.statistics(DEMAND, "month", "2026-11-01 00:00", "2027-01-01 00:00", {"max"})
+    assert [(row["start"], row["max"]) for row in months] == [
+        (_local_timestamp("2026-11-01 00:00"), 2.912),
+        (_local_timestamp("2026-12-01 00:00"), 1.736),
+    ]
+    days = await sim.statistics(DEMAND, "day", "2026-11-27 00:00", "2026-12-02 00:00", {"max"})
+    assert [(row["start"], row["max"]) for row in days] == [
+        (_local_timestamp("2026-11-27 00:00"), 0.4),
+        (_local_timestamp("2026-11-28 00:00"), 2.912),
+        (_local_timestamp("2026-11-29 00:00"), 0.4),
+        (_local_timestamp("2026-11-30 00:00"), 0.4),
+        (_local_timestamp("2026-12-01 00:00"), 1.736),
+    ]
+
+
+async def test_demand_statistic_hour(sim: Simulation, portal: FakePortal) -> None:
+    """Test an hour of the demand statistic has the mean, lowest and highest of its four slots."""
+    portal.set_demand("2026-11-28 13:00", 2.912)
+    portal.set_demand("2026-11-28 13:30", 0.0)
+
+    await sim.start("2026-11-29 10:00")
+
+    hours = await sim.statistics(DEMAND, "hour", "2026-11-28 13:00", "2026-11-28 14:00", {"mean", "min", "max"})
+    assert [(row["mean"], row["min"], row["max"]) for row in hours] == [
+        (0.928, 0.0, 2.912)
+    ]  # (2.912 + 0.4 + 0 + 0.4) / 4
+
+
+async def _days_with_demand(sim: Simulation, start: str, end: str) -> list[str]:
+    """Return the local days the demand statistic has rows for."""
+    rows = await sim.statistics(DEMAND, "day", start, end, {"max"})
+    return [f"{dt_util.as_local(dt_util.utc_from_timestamp(cast(float, row['start']))):%m-%d}" for row in rows]
+
+
+async def test_install_mid_month_has_the_whole_month(sim: Simulation, portal: FakePortal) -> None:
+    """Test a new install shows the month's peak and imports the month so far, not only the last days."""
+    portal.set_demand("2026-11-03 07:00", 2.2)
+
+    await sim.start("2026-11-20 10:00")
+
+    assert sim.state("monthly_peak_demand") == "2.2"
+    assert await _days_with_demand(sim, "2026-10-01 00:00", "2026-12-01 00:00") == [
+        f"11-{day:02}" for day in range(1, 20)
+    ]
+
+
+async def test_outage_within_the_month_is_caught_up(sim: Simulation, portal: FakePortal) -> None:
+    """Test the demand statistic gets the days a failing portal left out, once it works again."""
+    await sim.start("2026-11-04 10:00")
+    portal.fail("raw")
+    await sim.run_until("2026-11-14 10:00")
+    portal.recover("raw")
+    await sim.run_until("2026-11-14 17:00")
+
+    assert await _days_with_demand(sim, "2026-11-01 00:00", "2026-12-01 00:00") == [
+        f"11-{day:02}" for day in range(1, 14)
+    ]
+
+
+async def test_outage_across_a_month_change_is_caught_up(sim: Simulation, portal: FakePortal) -> None:
+    """Test the statistics get the days a long outage left out, also those of the month before."""
+    portal.set_demand("2026-11-22 18:00", 4.2)
+    await sim.start("2026-11-19 10:00")
+    portal.fail("raw")
+    await sim.run_until("2026-12-03 10:00")
+    portal.recover("raw")
+    await sim.run_until("2026-12-03 17:00")
+
+    assert await _days_with_demand(sim, "2026-11-01 00:00", "2026-12-03 00:00") == [
+        *(f"11-{day:02}" for day in range(1, 31)),
+        "12-01",
+        "12-02",
+    ]
+    months = await sim.statistics(DEMAND, "month", "2026-11-01 00:00", "2027-01-01 00:00", {"max"})
+    assert [row["max"] for row in months] == [4.2, 0.4]
+    consumption = await sim.statistics(CONSUMPTION, "month", "2026-11-01 00:00", "2026-12-01 00:00", {"change"})
+    assert consumption[0]["change"] == pytest.approx(288.95)  # 2880 slots of 0.1, one of 1.05
+
+
+async def test_daylight_saving_time_ends(sim: Simulation, portal: FakePortal) -> None:
+    """Test the 25-hour day: the repeated hour has its own rows, and its peak the right slot."""
+    portal.set_demand("2026-10-25 02:30", 2.9)  # the first 02:30, still summer time
+
+    await sim.start("2026-10-26 10:00")
+
+    assert sim.state("monthly_peak_demand") == "2.9"
+    assert sim.state("monthly_peak_demand_time") == "2026-10-25T00:30:00+00:00"
+    hours = await sim.statistics(DEMAND, "hour", "2026-10-25 00:00", "2026-10-26 00:00", {"max"})
+    assert len(hours) == 25
+    assert [row["max"] for row in hours].count(2.9) == 1
+
+
+async def test_year_change(sim: Simulation, portal: FakePortal) -> None:
+    """Test the peak moves to January with the first day of the new year, and both years keep their peaks."""
+    portal.set_demand("2026-12-30 18:00", 3.1)
+    portal.set_demand("2027-01-01 12:00", 2.4)
+
+    await sim.start("2026-12-31 10:00")
+    await sim.run_until("2027-01-02 05:00")
+    assert sim.state("monthly_peak_demand") == "3.1"
+    # 365 days of 9.6 kWh (the 92 and 100 slot days even out), one slot 0.775 instead of 0.1
+    assert sim.state("yearly_consumption") == "3504.675"
+
+    await sim.run_until("2027-01-02 12:00")
+    assert sim.state("monthly_peak_demand") == "2.4"
+    assert sim.state("yearly_consumption") == "10.1"  # 1 January: 96 slots at 0.1 kWh, one of them 0.6
+    months = await sim.statistics(DEMAND, "month", "2026-12-01 00:00", "2027-02-01 00:00", {"max"})
+    assert [row["max"] for row in months] == [3.1, 2.4]
+
+
+CONSUMPTION = "netz_noe_smartmeter:at0020000000000000001000000654321"
+
+
+async def test_backfill_demand_leaves_the_consumption_alone(sim: Simulation, portal: FakePortal) -> None:
+    """Test the demand backfill imports the demand history and does not rebuild the consumption statistic."""
+    portal.set_demand("2025-03-12 19:00", 4.4)
+    await sim.start("2026-11-20 10:00")
+
+    response = await sim.call("backfill_statistics", {"statistic": "demand", "start_year": 2025})
+
+    assert response["total_entries"] == 16512  # 688 days from 1 January 2025 to 19 November 2026, DST evens out
+    months = await sim.statistics(DEMAND, "month", "2025-01-01 00:00", "2026-12-01 00:00", {"max"})
+    assert len(months) == 23
+    assert months[2]["max"] == 4.4
+    assert len(await _days_with_demand(sim, "2025-01-01 00:00", "2026-12-01 00:00")) == 688
+    consumption = await sim.statistics(CONSUMPTION, "day", "2025-01-01 00:00", "2026-12-01 00:00", {"change"})
+    assert len(consumption) == 19  # still only what the polls imported, 1 to 19 November
+
+
+async def test_get_peak_demand_per_month(sim: Simulation, portal: FakePortal) -> None:
+    """Test the action returns each month's peak and the exact slot, in local time."""
+    portal.set_demand("2026-09-14 19:15", 3.2)
+    portal.set_demand("2026-10-25 02:30", 2.9)  # the first 02:30 of the day summer time ends
+    portal.set_demand("2026-11-28 13:00", 2.912)
+    await sim.start("2026-11-29 10:00")
+
+    response = await sim.call("get_peak_demand", {"start": "2026-09-01", "end": "2026-11-30"})
+
+    assert response == {
+        "peaks": [
+            {"period": "2026-09-01", "demand": 3.2, "time": "2026-09-14T19:15:00+02:00"},
+            {"period": "2026-10-01", "demand": 2.9, "time": "2026-10-25T02:30:00+02:00"},
+            {"period": "2026-11-01", "demand": 2.912, "time": "2026-11-28T13:00:00+01:00"},
+        ]
+    }
+
+
+async def test_get_peak_demand_per_month_covers_whole_months(sim: Simulation, portal: FakePortal) -> None:
+    """Test a month's peak covers the whole month, also when the range starts or ends within it."""
+    portal.set_demand("2026-10-03 08:00", 2.6)
+    portal.set_demand("2026-11-27 20:00", 3.1)
+    await sim.start("2026-11-29 10:00")
+
+    response = await sim.call("get_peak_demand", {"start": "2026-10-15", "end": "2026-11-10"})
+
+    assert response == {
+        "peaks": [
+            {"period": "2026-10-01", "demand": 2.6, "time": "2026-10-03T08:00:00+02:00"},
+            {"period": "2026-11-01", "demand": 3.1, "time": "2026-11-27T20:00:00+01:00"},
+        ]
+    }
+
+
+async def test_get_peak_demand_with_rejected_credentials(sim: Simulation, portal: FakePortal) -> None:
+    """Test the action fails with a Home Assistant error when the portal rejects the login."""
+    await sim.start("2026-11-29 10:00")
+    portal.fail("raw", NetzNoeAuthError("Invalid credentials"))
+
+    with pytest.raises(HomeAssistantError, match="Reading the 15-min data failed: Invalid credentials"):
+        _ = await sim.call("get_peak_demand", {"start": "2026-11-01"})
+
+
+async def test_get_peak_demand_per_day(sim: Simulation, portal: FakePortal) -> None:
+    """Test the action returns each day's peak, the first slot of a day where all are equal."""
+    portal.set_demand("2026-11-28 13:00", 2.912)
+    await sim.start("2026-11-29 10:00")
+
+    response = await sim.call("get_peak_demand", {"start": "2026-11-27", "end": "2026-11-28", "period": "day"})
+
+    assert response == {
+        "peaks": [
+            {"period": "2026-11-27", "demand": 0.4, "time": "2026-11-27T00:00:00+01:00"},
+            {"period": "2026-11-28", "demand": 2.912, "time": "2026-11-28T13:00:00+01:00"},
+        ]
+    }
+
+
+@pytest.mark.parametrize(
+    ("data", "message"),
+    [
+        pytest.param(
+            {"start": "2026-11-20", "end": "2026-11-10"}, "End must not be before start", id="end_before_start"
+        ),
+        pytest.param({"start": "2025-01-01", "end": "2026-01-02"}, "at most 366 days", id="too_long"),
+        pytest.param({"start": "2026-11-29"}, "Start must be before today", id="start_today"),
+    ],
+)
+async def test_get_peak_demand_rejects_invalid_ranges(
+    sim: Simulation, portal: FakePortal, data: dict[str, object], message: str
+) -> None:
+    """Test the action refuses ranges it can't answer, before it asks the portal."""
+    await sim.start("2026-11-29 10:00")
+    requests = len(portal.requests)
+
+    with pytest.raises(ServiceValidationError, match=message):
+        _ = await sim.call("get_peak_demand", data)
+    assert len(portal.requests) == requests
+
+
+async def test_peak_sensor_keeps_no_statistics_of_its_own(sim: Simulation) -> None:
+    """Test the peak sensor has no state class: its history would put a month's peak into the next month."""
+    await sim.start("2026-11-29 10:00")
+
+    state = sim.hass.states.get(sim.entity_id("monthly_peak_demand"))
+    assert state is not None
+    assert ATTR_STATE_CLASS not in state.attributes
+
+
+@pytest.mark.parametrize(
+    ("data", "consumption_calls", "energy_community_calls"),
+    [
+        pytest.param({"statistic": "energy_community"}, 0, 1, id="statistic"),
+        pytest.param({"energy_community": True}, 0, 1, id="older_flag"),
+        pytest.param({}, 1, 0, id="default"),
+    ],
+)
+async def test_backfill_picks_the_statistic(
+    sim: Simulation, data: dict[str, object], consumption_calls: int, energy_community_calls: int
+) -> None:
+    """Test the backfill rebuilds the statistic it was asked for, also with the older energy_community flag."""
+    await sim.start("2026-11-29 10:00")
+
+    with (
+        patch(f"{SERVICES}.async_backfill_statistics", return_value={"total_entries": 1}) as consumption,
+        patch(
+            f"{SERVICES}.async_backfill_energy_community_statistics", return_value={"total_entries": 1}
+        ) as energy_community,
+    ):
+        _ = await sim.call("backfill_statistics", data)
+
+    assert (consumption.await_count, energy_community.await_count) == (consumption_calls, energy_community_calls)
+
+
+async def test_backfill_rejects_two_statistics(sim: Simulation) -> None:
+    """Test the older energy_community flag can't be combined with another statistic."""
+    await sim.start("2026-11-29 10:00")
+
+    with pytest.raises(ServiceValidationError, match="energy_community can't be combined with statistic demand"):
+        _ = await sim.call("backfill_statistics", {"statistic": "demand", "energy_community": True})
+
+
+async def test_get_peak_demand_while_the_portal_fails(sim: Simulation, portal: FakePortal) -> None:
+    """Test the action fails with the portal's error instead of returning no peaks."""
+    await sim.start("2026-11-29 10:00")
+    portal.fail("raw")
+
+    with pytest.raises(HomeAssistantError, match="Raw data for 2026-11-01 to 2026-11-29 failed after 3 retries"):
+        _ = await sim.call("get_peak_demand", {"start": "2026-11-01"})

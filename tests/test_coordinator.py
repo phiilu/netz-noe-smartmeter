@@ -12,6 +12,8 @@ from freezegun.api import FrozenDateTimeFactory
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.update_coordinator import UpdateFailed
+from homeassistant.util import dt as dt_util
+from sqlalchemy.exc import SQLAlchemyError
 
 from custom_components.netz_noe_smartmeter.api import (
     NetzNoeApi,
@@ -22,7 +24,11 @@ from custom_components.netz_noe_smartmeter.api import (
     NetzNoeRateLimitError,
 )
 from custom_components.netz_noe_smartmeter.const import DOMAIN
-from custom_components.netz_noe_smartmeter.coordinator import EnergyCommunitySplit, NetzNoeCoordinator, NetzNoeData
+from custom_components.netz_noe_smartmeter.coordinator import (
+    EnergyCommunitySplit,
+    NetzNoeCoordinator,
+    NetzNoeData,
+)
 from custom_components.netz_noe_smartmeter.statistics import EnergyCommunityDay
 
 from .common import MockConfigEntry
@@ -37,6 +43,8 @@ from .conftest import (
     MOCK_WEEK_RESPONSE,
     MOCK_YEAR_RESPONSE,
 )
+
+COORDINATOR = "custom_components.netz_noe_smartmeter.coordinator"
 
 
 def _make_coordinator(
@@ -99,7 +107,6 @@ async def test_update_data_success(hass: HomeAssistant) -> None:
     assert data.yearly_total == pytest.approx(60.0)
 
     # Raw records are imported as statistics
-    assert data.raw_records == MOCK_RAW_RESPONSE
     mock_import.assert_awaited_once_with(hass, MOCK_METER_ID, MOCK_RAW_RESPONSE)
 
 
@@ -460,15 +467,15 @@ async def test_update_data_partial_failure(hass: HomeAssistant) -> None:
     with patch(
         "custom_components.netz_noe_smartmeter.coordinator.async_import_raw_statistics",
         new_callable=AsyncMock,
-    ):
+    ) as mock_import:
         data = await coord._async_update_data()
 
     # Day data should still be present
     assert data.daily_total is not None
     # Week data missing due to failure
     assert data.weekly_daily_values == []
-    # Raw records missing
-    assert data.raw_records == []
+    # No raw records to import
+    mock_import.assert_not_called()
 
 
 # -- _async_update_data: day data fallback --
@@ -625,25 +632,64 @@ async def test_update_data_no_day_data(hass: HomeAssistant) -> None:
     assert data.daily_date is None
 
 
+async def test_update_data_catches_up_at_most_92_days(hass: HomeAssistant, caplog: pytest.LogCaptureFixture) -> None:
+    """Test a poll after a long outage fetches the last 92 days in its one request and points to the backfill."""
+    api = _mock_api()
+    coord = _make_coordinator(hass, api)
+    today = dt_util.now().date()
+    imported_until = dt_util.start_of_local_day(today - timedelta(days=200))
+
+    with (
+        patch(f"{COORDINATOR}.async_imported_until", AsyncMock(return_value=imported_until)),
+        patch(f"{COORDINATOR}.async_import_raw_statistics", new_callable=AsyncMock),
+        patch(f"{COORDINATOR}.async_import_demand_statistics", new_callable=AsyncMock),
+    ):
+        _ = await coord._async_update_data()
+
+    api.get_raw.assert_awaited_once_with(MOCK_METER_ID, today - timedelta(days=92), today)
+    assert f"The statistics of Smart Meter end on {imported_until.date()}" in caplog.text
+    assert "backfill_statistics adds the rest" in caplog.text
+
+
+async def test_update_data_survives_a_failed_statistics_lookup(
+    hass: HomeAssistant, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Test a recorder error while looking up where the statistics end leaves the poll its month."""
+    api = _mock_api()
+    coord = _make_coordinator(hass, api)
+    today = dt_util.now().date()
+    newest = today - timedelta(days=1)
+
+    with (
+        patch(f"{COORDINATOR}.async_imported_until", AsyncMock(side_effect=SQLAlchemyError("database is locked"))),
+        patch(f"{COORDINATOR}.async_import_raw_statistics", new_callable=AsyncMock),
+        patch(f"{COORDINATOR}.async_import_demand_statistics", new_callable=AsyncMock),
+    ):
+        data = await coord._async_update_data()
+
+    api.get_raw.assert_awaited_once_with(MOCK_METER_ID, newest.replace(day=1), today)
+    assert data.daily_total is not None
+    assert "Failed to read where the statistics of Smart Meter end" in caplog.text
+
+
 # -- Statistics import error handling --
 
 
-async def test_update_data_statistics_import_failure_non_fatal(
-    hass: HomeAssistant,
-) -> None:
+@pytest.mark.parametrize("import_function", ["async_import_raw_statistics", "async_import_demand_statistics"])
+async def test_update_data_statistics_import_failure_non_fatal(hass: HomeAssistant, import_function: str) -> None:
     """Test that a statistics import failure is logged but doesn't fail the update."""
     api = _mock_api()
     coord = _make_coordinator(hass, api)
 
     with patch(
-        "custom_components.netz_noe_smartmeter.coordinator.async_import_raw_statistics",
+        f"custom_components.netz_noe_smartmeter.coordinator.{import_function}",
         new_callable=AsyncMock,
         side_effect=RuntimeError("db error"),
     ):
         # Should not raise despite the import failure
         data = await coord._async_update_data()
 
-    assert data.raw_records == MOCK_RAW_RESPONSE
+    assert data.daily_total is not None
 
 
 # -- _async_update_data: rate limit handling --
@@ -759,8 +805,8 @@ async def test_first_refresh_skips_raw_data(hass: HomeAssistant) -> None:
     with patch(
         "custom_components.netz_noe_smartmeter.coordinator.async_import_raw_statistics",
         new_callable=AsyncMock,
-    ):
+    ) as mock_import:
         data = await coord._async_update_data()
 
     api.get_raw.assert_called_once()
-    assert data.raw_records == MOCK_RAW_RESPONSE
+    mock_import.assert_awaited_once_with(hass, MOCK_METER_ID, MOCK_RAW_RESPONSE)

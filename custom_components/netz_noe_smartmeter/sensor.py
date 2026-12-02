@@ -4,20 +4,22 @@ from __future__ import annotations
 
 import logging
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from functools import cached_property
 from typing import TYPE_CHECKING, ClassVar, cast, override
 
 from homeassistant.components.sensor import (
+    RestoreSensor,
     SensorDeviceClass,
     SensorEntity,
     SensorEntityDescription,
+    SensorExtraStoredData,
     SensorStateClass,
 )
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import EntityCategory, UnitOfEnergy
+from homeassistant.const import EntityCategory, UnitOfEnergy, UnitOfPower
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
@@ -27,6 +29,7 @@ from homeassistant.util import dt as dt_util
 
 from .const import CONF_METER_ID, DOMAIN, NetzNoeConfigData
 from .coordinator import EnergyCommunitySplit, NetzNoeCoordinator, NetzNoeData
+from .demand import Peak
 
 if TYPE_CHECKING:
     from homeassistant.helpers.device_registry import ChildDeviceInfo  # Home Assistant 2026.9+
@@ -51,6 +54,8 @@ async def async_setup_entry(
         NetzNoeWeeklyConsumptionSensor(coordinator, meter_id),
         NetzNoeMonthlyConsumptionSensor(coordinator, meter_id),
         NetzNoeYearlyConsumptionSensor(coordinator, meter_id),
+        NetzNoeMonthlyPeakDemandSensor(coordinator, meter_id),
+        NetzNoeMonthlyPeakDemandTimeSensor(coordinator, meter_id),
         NetzNoeLastUpdatedSensor(coordinator, meter_id),
         NetzNoeBackfillStatusSensor(coordinator, meter_id),
     ]
@@ -364,6 +369,105 @@ class NetzNoeEnergyCommunitySensor(NetzNoeConsumptionSensor):
         """Return the first day of the period the split covers, which can be the period before the consumption's."""
         split = self.entity_description.split_fn(data)
         return split.start if split else None
+
+
+@dataclass
+class PeakExtraStoredData(SensorExtraStoredData):
+    """A monthly peak sensor's stored data, with the whole peak to restore it after a restart."""
+
+    peak: Peak | None
+
+    @override
+    def as_dict(self) -> dict[str, object]:
+        """Return the stored data as a dict that can be stored as JSON."""
+        peak = {"demand": self.peak.demand, "start": self.peak.start.isoformat()} if self.peak else None
+        return {**super().as_dict(), "peak": peak}
+
+
+def _restored_peak(stored: Mapping[str, object]) -> Peak | None:
+    """Return the peak stored by PeakExtraStoredData, None if there is none."""
+    peak = stored.get("peak")
+    if not isinstance(peak, dict):
+        return None
+    fields = cast(dict[str, object], peak)
+    demand, start = fields.get("demand"), fields.get("start")
+    if not isinstance(demand, int | float) or not isinstance(start, str):
+        return None
+    parsed = dt_util.parse_datetime(start)
+    return Peak(float(demand), parsed) if parsed else None
+
+
+class NetzNoeMonthlyPeakSensorBase(NetzNoeSensorBase, RestoreSensor):
+    """Base class for the monthly peak sensors.
+
+    The coordinator keeps the peak while a poll has no 15-min data, as long as
+    the newest day is in its month. The first refresh after setup skips that
+    data, so the sensors give the coordinator the peak they showed before the
+    restart; going unknown and back would retrigger numeric state automations.
+    """
+
+    _key: str
+
+    def __init__(self, coordinator: NetzNoeCoordinator, meter_id: str) -> None:
+        """Initialize."""
+        super().__init__(coordinator, meter_id, self._key)
+
+    @override
+    async def async_added_to_hass(self) -> None:
+        """Give the coordinator the peak from before the restart."""
+        await super().async_added_to_hass()
+        if (stored := await self.async_get_last_extra_data()) is not None and (
+            peak := _restored_peak(stored.as_dict())
+        ) is not None:
+            self.coordinator.async_restore_peak(peak)
+
+    @property
+    @override
+    def extra_restore_state_data(self) -> PeakExtraStoredData:
+        """Return the stored data with the peak to restore after a restart."""
+        return PeakExtraStoredData(self.native_value, self.native_unit_of_measurement, self._peak())
+
+    def _peak(self) -> Peak | None:
+        """Return the peak of the newest day's month."""
+        data = cast(NetzNoeData | None, self.coordinator.data)
+        return data.monthly_peak if data else None
+
+
+class NetzNoeMonthlyPeakDemandSensor(NetzNoeMonthlyPeakSensorBase):
+    """Sensor for the highest 15-min demand of the newest day's month, the basis of the demand charge.
+
+    No state class: the sensor keeps a month's peak until the next month's first
+    day is published, so its statistics would put it into the next month. The
+    demand statistic has the history.
+    """
+
+    _attr_device_class: SensorDeviceClass | None = SensorDeviceClass.POWER
+    _attr_native_unit_of_measurement: str | None = UnitOfPower.KILO_WATT
+    _key: str = "monthly_peak_demand"
+    _attr_suggested_display_precision: int | None = 3
+    _attr_icon: str | None = "mdi:flash-alert"
+
+    @cached_property
+    @override
+    def native_value(self) -> float | None:
+        """Return the highest 15-min demand of the newest day's month."""
+        peak = self._peak()
+        return peak.demand if peak else None
+
+
+class NetzNoeMonthlyPeakDemandTimeSensor(NetzNoeMonthlyPeakSensorBase):
+    """Sensor for the start of the 15-min slot with the peak of the newest day's month."""
+
+    _attr_device_class: SensorDeviceClass | None = SensorDeviceClass.TIMESTAMP
+    _attr_icon: str | None = "mdi:clock-alert-outline"
+    _key: str = "monthly_peak_demand_time"
+
+    @cached_property
+    @override
+    def native_value(self) -> datetime | None:
+        """Return the start of the 15-min slot with the peak of the newest day's month."""
+        peak = self._peak()
+        return peak.start if peak else None
 
 
 class NetzNoeLastUpdatedSensor(NetzNoeSensorBase):

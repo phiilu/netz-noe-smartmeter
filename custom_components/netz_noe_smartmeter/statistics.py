@@ -6,9 +6,9 @@ import asyncio
 import calendar
 import logging
 import math
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from functools import partial
 from typing import TypedDict, cast
@@ -22,7 +22,6 @@ from homeassistant.components.recorder.statistics import (
     async_add_external_statistics,
     get_last_statistics,
 )
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.recorder import get_instance
 from homeassistant.util import dt as dt_util
@@ -40,8 +39,12 @@ from .api import (
     energy_community_values,
 )
 from .const import CONF_STATISTIC_ID, DOMAIN, NetzNoeConfigData
+from .demand import demand_from_raw, hourly_demand, slot_start
 
 _LOGGER = logging.getLogger(__name__)
+
+# Gets (state, current step, estimated steps, values so far, what is being fetched)
+type ProgressCallback = Callable[[str, int, int, int, str], None]
 
 # Backfill settings
 BACKFILL_CHUNK_DAYS = 30
@@ -69,7 +72,7 @@ class EnergyCommunityBackfillResult(TypedDict, total=False):
 
 
 class BackfillResult(TypedDict, total=False):
-    """Return type of async_backfill_statistics."""
+    """Return type of async_backfill_statistics and async_backfill_demand_statistics; the demand has no kWh."""
 
     error: str
     total_entries: int
@@ -131,8 +134,23 @@ def _metadata(statistic_id: str, name: str) -> StatisticMetaData:
     )
 
 
-def _entry_title(entry: ConfigEntry | None, meter_id: str) -> str:
+def _demand_metadata(hass: HomeAssistant, meter_id: str) -> StatisticMetaData:
+    """Build the metadata of the hourly demand statistic, named after the entry like the others."""
+    return StatisticMetaData(
+        source=DOMAIN,
+        statistic_id=f"{statistic_id_for(meter_id)}_demand",
+        name=f"{_entry_title(hass, meter_id)} Leistung",
+        unit_of_measurement="kW",
+        has_mean=True,
+        has_sum=False,
+        mean_type=StatisticMeanType.ARITHMETIC,
+        unit_class="power",
+    )
+
+
+def _entry_title(hass: HomeAssistant, meter_id: str) -> str:
     """Return the title of the meter's config entry, the name of its statistics."""
+    entry = hass.config_entries.async_entry_for_domain_unique_id(DOMAIN, meter_id)
     return entry.title if entry else f"Smart Meter {meter_id}"
 
 
@@ -147,7 +165,7 @@ def _build_metadata(hass: HomeAssistant, meter_id: str) -> StatisticMetaData:
     statistic_id = statistic_id_for(meter_id)
     if entry:
         statistic_id = cast(NetzNoeConfigData, cast(object, entry.data)).get(CONF_STATISTIC_ID, statistic_id)
-    return _metadata(statistic_id, _entry_title(entry, meter_id))
+    return _metadata(statistic_id, _entry_title(hass, meter_id))
 
 
 def _energy_community_metadata(hass: HomeAssistant, meter_id: str) -> list[StatisticMetaData]:
@@ -156,7 +174,7 @@ def _energy_community_metadata(hass: HomeAssistant, meter_id: str) -> list[Stati
     The IDs come from the meter id, not the stored statistic ID: a meter that kept
     the statistic all meters shared before 0.2.0 must not share these.
     """
-    title = _entry_title(hass.config_entries.async_entry_for_domain_unique_id(DOMAIN, meter_id), meter_id)
+    title = _entry_title(hass, meter_id)
     return [
         _metadata(f"{statistic_id_for(meter_id)}_{series.key}", f"{title} {series.name}")
         for series in ENERGY_COMMUNITY_SERIES
@@ -167,33 +185,13 @@ def _parse_raw_to_intervals(
     raw_records: list[RawRecord],
     skip_before: datetime | None = None,
 ) -> dict[datetime, Decimal]:
-    """Parse raw 15-min records into interval-start keyed values.
-
-    Endtime is the END of the 15-min interval, so subtract 15 min to get
-    the interval start. Each entry is kept at 15-min resolution.
-    """
+    """Return the raw records' energy keyed by the start of their 15-min slot, from skip_before on."""
     intervals: dict[datetime, Decimal] = {}
     for record in raw_records:
-        value = record.get("MeasuredValue")
-        endtime = record.get("Endtime")
-        if value is None or endtime is None:
+        if (value := record.get("MeasuredValue")) is None or (start := slot_start(record.get("Endtime"))) is None:
             continue
-
-        ts = dt_util.parse_datetime(endtime)
-        if ts is None:
-            continue
-
-        if ts.tzinfo is None:
-            ts = ts.replace(tzinfo=UTC)
-
-        if skip_before and ts <= skip_before:
-            continue
-
-        # e.g. Endtime 10:15 -> interval start 10:00
-        # e.g. Endtime 11:00 -> interval start 10:45
-        interval_start = ts - timedelta(minutes=15)
-        intervals[interval_start] = Decimal(str(value))
-
+        if skip_before is None or start >= skip_before:
+            intervals[start] = Decimal(str(value))
     return intervals
 
 
@@ -312,6 +310,22 @@ async def async_import_raw_statistics(
     async_add_external_statistics(hass, metadata, statistics)
 
 
+async def async_import_demand_statistics(hass: HomeAssistant, meter_id: str, demand: Mapping[datetime, float]) -> None:
+    """Import the 15-min demand as hourly statistics, resuming after the last imported hour."""
+    metadata = _demand_metadata(hass, meter_id)
+    _, last_end = await _get_last_sum_and_end(hass, metadata["statistic_id"])
+    statistics = hourly_demand({slot: kw for slot, kw in demand.items() if last_end is None or slot >= last_end})
+    if not statistics:
+        return
+    _LOGGER.debug(
+        "Importing %d demand statistics entries (%s to %s)",
+        len(statistics),
+        statistics[0]["start"],
+        statistics[-1]["start"],
+    )
+    async_add_external_statistics(hass, metadata, statistics)
+
+
 async def async_import_energy_community_statistics(
     hass: HomeAssistant,
     meter_id: str,
@@ -365,9 +379,23 @@ async def async_apply_statistic_names(hass: HomeAssistant, meter_id: str) -> Non
     outside an energy community don't get empty ones.
     """
     async_add_external_statistics(hass, _build_metadata(hass, meter_id), [])
+    async_add_external_statistics(hass, _demand_metadata(hass, meter_id), [])
     for meta in _energy_community_metadata(hass, meter_id):
         if await async_statistic_has_data(hass, meta["statistic_id"]):
             async_add_external_statistics(hass, meta, [])
+
+
+async def async_imported_until(hass: HomeAssistant, meter_id: str) -> datetime | None:
+    """Return the end of the last hour the consumption and the demand statistic both have, None if neither has rows.
+
+    A statistic without rows doesn't count: right after an upgrade the demand
+    statistic is empty, and the consumption still catches up.
+    """
+    ends = await asyncio.gather(
+        _get_last_sum_and_end(hass, _build_metadata(hass, meter_id)["statistic_id"]),
+        _get_last_sum_and_end(hass, _demand_metadata(hass, meter_id)["statistic_id"]),
+    )
+    return min((end for _, end in ends if end is not None), default=None)
 
 
 async def async_statistic_has_data(hass: HomeAssistant, statistic_id: str) -> bool:
@@ -387,9 +415,10 @@ async def _async_statistic_diagnostics(hass: HomeAssistant, statistic_id: str) -
 
 
 async def async_get_statistics_diagnostics(hass: HomeAssistant, meter_id: str) -> dict[str, object]:
-    """Return the ID, last sum and end of the meter's statistic and its energy community statistics."""
-    meter, *energy_community = await asyncio.gather(
+    """Return the ID, last sum and end of the meter's statistics."""
+    meter, demand, *energy_community = await asyncio.gather(
         _async_statistic_diagnostics(hass, _build_metadata(hass, meter_id)["statistic_id"]),
+        _async_statistic_diagnostics(hass, _demand_metadata(hass, meter_id)["statistic_id"]),
         *(
             _async_statistic_diagnostics(hass, meta["statistic_id"])
             for meta in _energy_community_metadata(hass, meter_id)
@@ -397,6 +426,7 @@ async def async_get_statistics_diagnostics(hass: HomeAssistant, meter_id: str) -
     )
     return {
         **meter,
+        "demand": demand,
         "energy_community": {
             series.key: diagnostics
             for series, diagnostics in zip(ENERGY_COMMUNITY_SERIES, energy_community, strict=True)
@@ -413,7 +443,7 @@ async def _detect_earliest_data(
     Returns (year, month) or None if no data found.
     """
     delay = BACKFILL_DELAY_SECONDS
-    for year in range(EARLIEST_DATA_YEAR, date.today().year + 1):
+    for year in range(EARLIEST_DATA_YEAR, dt_util.now().date().year + 1):
         try:
             year_data = await api.get_year(meter_id, year, record_shape=False)
             monthly = year_data.get("values") or []
@@ -480,28 +510,88 @@ async def _async_clear_statistics(hass: HomeAssistant, statistic_ids: list[str])
     return True
 
 
-async def async_backfill_statistics(
+async def _async_replace_statistics(
     hass: HomeAssistant,
+    imports: list[tuple[StatisticMetaData, list[StatisticData]]],
+    statistics_name: str,
+    progress_callback: ProgressCallback | None,
+    progress: tuple[int, int, int],
+) -> str | None:
+    """Clear the statistics, then import their rows; an error message if the recorder did not confirm the clear.
+
+    Clearing first keeps rows of the incremental import from breaking the running sum.
+    """
+    if progress_callback:
+        progress_callback("clearing", *progress, "Clearing existing statistics")
+    if not await _async_clear_statistics(hass, [meta["statistic_id"] for meta, _ in imports]):
+        error = f"Failed to clear existing {statistics_name}"
+        _LOGGER.error("%s", error)
+        return error
+    for meta, statistics in imports:
+        if statistics:
+            async_add_external_statistics(hass, meta, statistics)
+    return None
+
+
+@dataclass(frozen=True)
+class RawHistory[V]:
+    """Each 15-min slot's value in a date range, keyed by the slot start, and in how many requests it came."""
+
+    values: dict[datetime, V]
+    chunks: int
+
+
+async def async_fetch_raw_history[V](
     api: NetzNoeApi,
     meter_id: str,
-    start_year: int | None = None,
-    progress_callback: Callable[[str, int, int, int, str], None] | None = None,
-) -> BackfillResult:
-    """Backfill historical data as 15-min statistics.
+    start_date: date,
+    end_date: date,
+    parse: Callable[[list[RawRecord]], dict[datetime, V]],
+    progress_callback: ProgressCallback | None = None,
+) -> RawHistory[V] | str:
+    """Fetch the raw data from start_date to end_date (exclusive) and parse it; an error message if that fails.
 
-    Fetches raw data in 30-day chunks with 3-second delays between
-    API calls to avoid rate limits.
-
-    Args:
-        start_year: Year to start from. If None, auto-detects the earliest
-                    year with data via the Year endpoint.
-        progress_callback: Called after each chunk with
-            (state, current_chunk, estimated_total, records_so_far, date_range_str).
-
-    Returns a summary dict with total_intervals, total_kwh, date_range.
+    Fetches in 30-day chunks with 3-second delays between requests to avoid
+    rate limits, and parses each chunk as it arrives, so a backfill of years
+    holds the values and not the records. progress_callback gets (state,
+    chunk, estimated chunks, values so far, date range) after each chunk.
     """
-    _LOGGER.info("Starting historical backfill for meter ending in %s", meter_id[-4:])
+    estimated_chunks = max(1, math.ceil((end_date - start_date).days / BACKFILL_CHUNK_DAYS))
+    values: dict[datetime, V] = {}
+    chunk_start = start_date
+    chunks = 0
+    while chunk_start < end_date:
+        chunk_end = min(chunk_start + timedelta(days=BACKFILL_CHUNK_DAYS), end_date)
+        chunk = await _fetch_with_retries(
+            partial(api.get_raw, meter_id, chunk_start, chunk_end, record_shape=False),
+            f"chunk {chunk_start} to {chunk_end}",
+        )
+        if chunk is None:
+            error = f"Raw data for {chunk_start} to {chunk_end} failed after {BACKFILL_CHUNK_MAX_RETRIES} retries"
+            _LOGGER.error("%s", error)
+            return error
 
+        values.update(parse(chunk))
+        chunks += 1
+        _LOGGER.debug("Raw chunk %d: %s to %s, %d records", chunks, chunk_start, chunk_end, len(chunk))
+        if progress_callback:
+            progress_callback("running", chunks, estimated_chunks, len(values), f"{chunk_start} to {chunk_end}")
+
+        chunk_start = chunk_end
+        if chunk_start < end_date:
+            await asyncio.sleep(BACKFILL_DELAY_SECONDS)
+
+    return RawHistory(values, chunks)
+
+
+async def _async_fetch_backfill_history[V](
+    api: NetzNoeApi,
+    meter_id: str,
+    start_year: int | None,
+    parse: Callable[[list[RawRecord]], dict[datetime, V]],
+    progress_callback: ProgressCallback | None,
+) -> RawHistory[V] | str:
+    """Fetch the raw data from start_year, or the earliest data, up to yesterday; an error message if that fails."""
     if start_year is not None:
         start_date = date(start_year, 1, 1)
         _LOGGER.info("Using provided start year: %d", start_year)
@@ -510,102 +600,98 @@ async def async_backfill_statistics(
         result = await _detect_earliest_data(api, meter_id)
         if result is None:
             _LOGGER.warning("No historical data found")
-            return BackfillResult(error="No historical data found")
+            return "No historical data found"
         start_date = date(result[0], result[1], 1)
 
-    end_date = date.today()
-    total_days = (end_date - start_date).days
-    estimated_chunks = max(1, math.ceil(total_days / BACKFILL_CHUNK_DAYS))
-    _LOGGER.info("Backfilling from %s to %s", start_date, end_date)
+    _LOGGER.info("Backfilling from %s to %s", start_date, dt_util.now().date())
+    return await async_fetch_raw_history(api, meter_id, start_date, dt_util.now().date(), parse, progress_callback)
 
-    # Collect all 15-min intervals in chunks
-    all_intervals: dict[datetime, Decimal] = {}
-    chunk_start = start_date
-    chunk_count = 0
 
-    while chunk_start < end_date:
-        chunk_end = min(chunk_start + timedelta(days=BACKFILL_CHUNK_DAYS), end_date)
-        records = await _fetch_with_retries(
-            partial(api.get_raw, meter_id, chunk_start, chunk_end), f"chunk {chunk_start} to {chunk_end}"
-        )
-        if records is None:
-            error = f"Backfill failed for chunk {chunk_start} to {chunk_end} after {BACKFILL_CHUNK_MAX_RETRIES} retries"
-            _LOGGER.error("%s", error)
-            return BackfillResult(error=error)
+async def async_backfill_statistics(
+    hass: HomeAssistant,
+    api: NetzNoeApi,
+    meter_id: str,
+    start_year: int | None = None,
+    progress_callback: ProgressCallback | None = None,
+) -> BackfillResult:
+    """Rebuild the consumption statistic from the raw data since start_year, or the earliest data.
 
-        chunk_intervals = _parse_raw_to_intervals(records)
-        all_intervals.update(chunk_intervals)
-        chunk_count += 1
-        _LOGGER.info(
-            "Backfill chunk %d: %s to %s — %d records, %d intervals",
-            chunk_count,
-            chunk_start,
-            chunk_end,
-            len(records),
-            len(chunk_intervals),
-        )
-        if progress_callback:
-            progress_callback(
-                "running",
-                chunk_count,
-                estimated_chunks,
-                len(all_intervals),
-                f"{chunk_start} to {chunk_end}",
-            )
-
-        chunk_start = chunk_end
-        await asyncio.sleep(BACKFILL_DELAY_SECONDS)
-
-    if not all_intervals:
+    progress_callback gets (state, current_chunk, estimated_total, values_so_far, date_range_str).
+    """
+    _LOGGER.info("Starting historical backfill for meter ending in %s", meter_id[-4:])
+    history = await _async_fetch_backfill_history(api, meter_id, start_year, _parse_raw_to_intervals, progress_callback)
+    if isinstance(history, str):
+        return BackfillResult(error=history)
+    if not history.values:
         _LOGGER.warning("Backfill produced no data")
         return BackfillResult(error="No raw data returned")
 
     # Aggregate 15-min intervals into hourly sums (HA requires top-of-hour timestamps)
-    hourly = _aggregate_to_hourly(all_intervals)
-    _LOGGER.info(
-        "Aggregated %d 15-min intervals into %d hourly buckets",
-        len(all_intervals),
-        len(hourly),
-    )
-
-    # Build statistics with running sum (sorted chronologically)
-    metadata = _build_metadata(hass, meter_id)
+    hourly = _aggregate_to_hourly(history.values)
+    _LOGGER.info("Aggregated %d 15-min intervals into %d hourly buckets", len(history.values), len(hourly))
     statistics, running_sum = _cumulative_statistics(hourly, Decimal(0))
 
-    # Clear any existing statistics to avoid sum discontinuities with
-    # entries written by the incremental import before backfill ran.
-    if progress_callback:
-        progress_callback(
-            "clearing",
-            chunk_count,
-            estimated_chunks,
-            len(all_intervals),
-            "Clearing existing statistics",
-        )
-
-    if not await _async_clear_statistics(hass, [metadata["statistic_id"]]):
-        error = "Failed to clear existing statistics"
-        _LOGGER.error("%s", error)
+    progress = (history.chunks, history.chunks, len(history.values))
+    metadata = _build_metadata(hass, meter_id)
+    if error := await _async_replace_statistics(
+        hass, [(metadata, statistics)], "statistics", progress_callback, progress
+    ):
         return BackfillResult(error=error)
-
-    _LOGGER.info("Cleared existing statistics")
-
     _LOGGER.info(
-        "Backfill complete: importing %d hourly entries (%s to %s, total=%.3f kWh)",
+        "Backfill complete: imported %d hourly entries (%s to %s, total=%.3f kWh)",
         len(statistics),
         statistics[0]["start"],
         statistics[-1]["start"],
         float(running_sum),
     )
-    async_add_external_statistics(hass, metadata, statistics)
-
     return BackfillResult(
         total_entries=len(statistics),
-        total_15min_intervals=len(all_intervals),
+        total_15min_intervals=len(history.values),
         total_kwh=round(float(running_sum), 3),
         start=str(statistics[0]["start"]),
         end=str(statistics[-1]["start"]),
-        chunks_fetched=chunk_count,
+        chunks_fetched=history.chunks,
+    )
+
+
+async def async_backfill_demand_statistics(
+    hass: HomeAssistant,
+    api: NetzNoeApi,
+    meter_id: str,
+    start_year: int | None = None,
+    progress_callback: ProgressCallback | None = None,
+) -> BackfillResult:
+    """Rebuild the demand statistic from the raw data since start_year, or the earliest data.
+
+    Leaves the consumption statistic as it is. progress_callback gets the same
+    arguments as for async_backfill_statistics.
+    """
+    _LOGGER.info("Starting demand backfill for meter ending in %s", meter_id[-4:])
+    history = await _async_fetch_backfill_history(api, meter_id, start_year, demand_from_raw, progress_callback)
+    if isinstance(history, str):
+        return BackfillResult(error=history)
+    statistics = hourly_demand(history.values)
+    if not statistics:
+        _LOGGER.warning("Demand backfill produced no data")
+        return BackfillResult(error="No raw data returned")
+
+    progress = (history.chunks, history.chunks, len(history.values))
+    metadata = _demand_metadata(hass, meter_id)
+    if error := await _async_replace_statistics(
+        hass, [(metadata, statistics)], "demand statistics", progress_callback, progress
+    ):
+        return BackfillResult(error=error)
+    _LOGGER.info(
+        "Demand backfill complete: imported %d hourly entries (%s to %s)",
+        len(statistics),
+        statistics[0]["start"],
+        statistics[-1]["start"],
+    )
+    return BackfillResult(
+        total_entries=len(statistics),
+        start=str(statistics[0]["start"]),
+        end=str(statistics[-1]["start"]),
+        chunks_fetched=history.chunks,
     )
 
 
@@ -651,7 +737,7 @@ async def async_backfill_energy_community_statistics(
     api: NetzNoeApi,
     meter_id: str,
     start_year: int | None = None,
-    progress_callback: Callable[[str, int, int, int, str], None] | None = None,
+    progress_callback: ProgressCallback | None = None,
 ) -> EnergyCommunityBackfillResult:
     """Backfill the energy community split as hourly statistics.
 
@@ -690,16 +776,14 @@ async def async_backfill_energy_community_statistics(
         _LOGGER.warning("No energy community data found")
         return EnergyCommunityBackfillResult(error="No energy community data found")
 
-    if progress_callback:
-        progress_callback("clearing", len(days), len(days), values, "Clearing existing statistics")
-    if not await _async_clear_statistics(hass, [meta["statistic_id"] for meta in metadata]):
-        error = "Failed to clear existing energy community statistics"
-        _LOGGER.error("%s", error)
+    if error := await _async_replace_statistics(
+        hass,
+        [(meta, imports[series.key][0]) for series, meta in zip(ENERGY_COMMUNITY_SERIES, metadata, strict=True)],
+        "energy community statistics",
+        progress_callback,
+        (len(days), len(days), values),
+    ):
         return EnergyCommunityBackfillResult(error=error)
-
-    for series, meta in zip(ENERGY_COMMUNITY_SERIES, metadata, strict=True):
-        if statistics := imports[series.key][0]:
-            async_add_external_statistics(hass, meta, statistics)
     _LOGGER.info("Energy community backfill complete: %d hours (%s to %s)", len(hours), hours[0], hours[-1])
     return EnergyCommunityBackfillResult(
         total_entries=len(hours),

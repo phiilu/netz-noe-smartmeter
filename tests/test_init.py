@@ -3,26 +3,33 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Awaitable, Callable, Generator
+from collections.abc import Callable, Generator
 from datetime import UTC, datetime
-from types import SimpleNamespace
 from typing import cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from freezegun.api import FrozenDateTimeFactory
 from homeassistant.components.recorder.models import StatisticData, StatisticMeanType, StatisticMetaData
 from homeassistant.components.recorder.statistics import async_add_external_statistics
 from homeassistant.config_entries import ConfigEntryState
-from homeassistant.core import HomeAssistant, ServiceCall, ServiceResponse
+from homeassistant.core import (
+    Event,
+    EventStateChangedData,
+    HomeAssistant,
+    State,
+    callback,
+)
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.event import async_track_state_change_event
 
-from custom_components.netz_noe_smartmeter.api import NetzNoeAuthError
+from custom_components.netz_noe_smartmeter.api import NetzNoeApiError, NetzNoeAuthError
 from custom_components.netz_noe_smartmeter.const import CONF_STATISTIC_ID, DOMAIN, LEGACY_STATISTIC_ID
 from custom_components.netz_noe_smartmeter.sensor import ENERGY_COMMUNITY_SENSORS
 from custom_components.netz_noe_smartmeter.statistics import statistic_id_for
 
-from .common import MockConfigEntry, async_wait_recording_done
+from .common import MockConfigEntry, async_wait_recording_done, mock_restore_cache_with_extra_data
 from .conftest import (
     MOCK_CONFIG_DATA,
     MOCK_EEG_RESPONSES,
@@ -32,8 +39,8 @@ from .conftest import (
 PATCH_API_CLS = "custom_components.netz_noe_smartmeter.NetzNoeApi"
 PATCH_SESSION_CLS = "custom_components.netz_noe_smartmeter.aiohttp.ClientSession"
 PATCH_COOKIE_JAR = "custom_components.netz_noe_smartmeter.aiohttp.CookieJar"
-PATCH_BACKFILL = "custom_components.netz_noe_smartmeter.async_backfill_statistics"
-PATCH_EC_BACKFILL = "custom_components.netz_noe_smartmeter.async_backfill_energy_community_statistics"
+PATCH_BACKFILL = "custom_components.netz_noe_smartmeter.services.async_backfill_statistics"
+PATCH_EC_BACKFILL = "custom_components.netz_noe_smartmeter.services.async_backfill_energy_community_statistics"
 
 
 def _mock_entry(meter_id: str = MOCK_METER_ID) -> MockConfigEntry:
@@ -83,74 +90,6 @@ async def test_async_setup_registers_service(hass: HomeAssistant) -> None:
 
     assert result is True
     assert hass.services.has_service(DOMAIN, "backfill_statistics")
-
-
-async def test_backfill_service_handler_rejects_non_integer_start_year(hass: HomeAssistant) -> None:
-    """Test handler-level guard rejects non-integer start_year values."""
-    from custom_components.netz_noe_smartmeter import async_setup
-
-    captured: dict[str, object] = {}
-
-    def _capture_register(
-        _domain: str,
-        _service: str,
-        service_func: Callable[[ServiceCall], Awaitable[ServiceResponse]],
-        **_kwargs: object,
-    ) -> None:
-        captured[_service] = service_func
-
-    with patch("homeassistant.core.ServiceRegistry.async_register", side_effect=_capture_register):
-        result = await async_setup(hass, {})
-
-    assert result is True
-    handler = cast(Callable[[ServiceCall], Awaitable[ServiceResponse]], captured["backfill_statistics"])
-
-    with pytest.raises(ServiceValidationError, match="start_year must be an integer"):
-        await handler(
-            ServiceCall(
-                hass,
-                DOMAIN,
-                "backfill_statistics",
-                {"start_year": "not-an-int"},
-                return_response=True,
-            )
-        )
-
-
-async def test_backfill_service_handler_rejects_non_string_config_entry_id(hass: HomeAssistant) -> None:
-    """Test handler-level guard rejects non-string config_entry_id values."""
-    from custom_components.netz_noe_smartmeter import async_setup
-
-    captured: dict[str, object] = {}
-
-    def _capture_register(
-        _domain: str,
-        _service: str,
-        service_func: Callable[[ServiceCall], Awaitable[ServiceResponse]],
-        **_kwargs: object,
-    ) -> None:
-        captured[_service] = service_func
-
-    with patch("homeassistant.core.ServiceRegistry.async_register", side_effect=_capture_register):
-        result = await async_setup(hass, {})
-
-    assert result is True
-    handler = cast(Callable[[ServiceCall], Awaitable[ServiceResponse]], captured["backfill_statistics"])
-    loaded_entry = SimpleNamespace(state=ConfigEntryState.LOADED, entry_id="entry-1")
-
-    with (
-        patch.object(hass.config_entries, "async_entries", return_value=[loaded_entry]),
-        pytest.raises(ServiceValidationError, match="config_entry_id must be a string"),
-    ):
-        await handler(
-            ServiceCall(
-                hass,
-                DOMAIN,
-                "backfill_statistics",
-                {"config_entry_id": 123},
-                return_response=True,
-            )
-        )
 
 
 # -- async_setup_entry / async_unload_entry --
@@ -306,8 +245,6 @@ async def test_setup_entry_api_partial_failure(
     The coordinator catches NetzNoeApiError per-endpoint and logs warnings
     rather than raising UpdateFailed, so the entry still loads with empty data.
     """
-    from custom_components.netz_noe_smartmeter.api import NetzNoeApiError
-
     _patch_api.get_day = AsyncMock(side_effect=NetzNoeApiError("timeout"))
     _patch_api.get_week = AsyncMock(side_effect=NetzNoeApiError("timeout"))
     _patch_api.get_year = AsyncMock(side_effect=NetzNoeApiError("timeout"))
@@ -321,6 +258,90 @@ async def test_setup_entry_api_partial_failure(
 
     # Individual API failures are non-fatal; entry still loads with empty data
     assert entry.state is ConfigEntryState.LOADED
+
+
+_PEAK_RAW = [{"MeasuredValue": 0.9, "Endtime": "2026-11-07T12:15:00-08:00"}]
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected_peaks", "expected_times"),
+    [
+        pytest.param(
+            AsyncMock(return_value=_PEAK_RAW),
+            ["2.832", "3.6"],
+            ["2026-11-02T21:45:00+00:00", "2026-11-07T20:00:00+00:00"],
+            id="full_refresh_replaces_restored",
+        ),
+        pytest.param(
+            AsyncMock(side_effect=NetzNoeApiError("timeout")),
+            ["2.832"],
+            ["2026-11-02T21:45:00+00:00"],
+            id="failed_raw_request_keeps_restored",
+        ),
+    ],
+)
+async def test_peak_sensors_restore_until_full_refresh(
+    hass: HomeAssistant,
+    freezer: FrozenDateTimeFactory,
+    _patch_aiohttp: AsyncMock,
+    _patch_api: MagicMock,
+    raw: AsyncMock,
+    expected_peaks: list[str],
+    expected_times: list[str],
+) -> None:
+    """Test the peak sensors show their last value after a restart instead of unknown.
+
+    The first refresh skips raw data, so without the restored value the sensors
+    would go unknown and back, and a numeric state trigger would fire again.
+    The full refresh replaces it, unless its raw request fails.
+    """
+    freezer.move_to("2026-11-10 12:00:00-08:00")  # test timezone is US/Pacific
+    _patch_api.get_raw = raw
+    entry = _mock_entry()
+    entry.add_to_hass(hass)
+    registry = er.async_get(hass)
+    peak_id = registry.async_get_or_create(
+        "sensor", DOMAIN, f"{MOCK_METER_ID}_monthly_peak_demand", suggested_object_id="peak", config_entry=entry
+    ).entity_id
+    time_id = registry.async_get_or_create(
+        "sensor",
+        DOMAIN,
+        f"{MOCK_METER_ID}_monthly_peak_demand_time",
+        suggested_object_id="peak_time",
+        config_entry=entry,
+    ).entity_id
+    stored_peak = {"demand": 2.832, "start": "2026-11-02T21:45:00+00:00"}
+    mock_restore_cache_with_extra_data(
+        hass,
+        [
+            (
+                State(peak_id, "2.832"),
+                {"native_value": 2.832, "native_unit_of_measurement": "kW", "peak": stored_peak},
+            ),
+            (
+                State(time_id, "2026-11-02T21:45:00+00:00"),
+                {
+                    "native_value": {"__type": "<class 'datetime.datetime'>", "isoformat": "2026-11-02T21:45:00+00:00"},
+                    "native_unit_of_measurement": None,
+                    "peak": stored_peak,
+                },
+            ),
+        ],
+    )
+    written: dict[str, list[str]] = {peak_id: [], time_id: []}
+
+    @callback
+    def _record(event: Event[EventStateChangedData]) -> None:
+        if (new_state := event.data["new_state"]) is not None:
+            written[new_state.entity_id].append(new_state.state)
+
+    _ = async_track_state_change_event(hass, [peak_id, time_id], _record)
+
+    await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    assert written[peak_id] == expected_peaks
+    assert written[time_id] == expected_times
 
 
 # -- backfill_statistics service --
@@ -475,8 +496,8 @@ async def test_backfill_service_multiple_entries_require_config_entry_id(
     _patch_api: AsyncMock,
 ) -> None:
     """Test service requires config_entry_id when multiple entries are loaded."""
-    entry1 = _mock_entry("AT0020000000000000000000100307150")
-    entry2 = _mock_entry("AT0020000000000000000000100307151")
+    entry1 = _mock_entry(MOCK_METER_ID)
+    entry2 = _mock_entry("AT0020000000000000001000000000002")
     entry1.add_to_hass(hass)
     entry2.add_to_hass(hass)
 
@@ -505,7 +526,7 @@ async def test_backfill_service_multiple_entries_require_config_entry_id(
 
     assert result == {"imported_count": 1}
     mock_backfill.assert_awaited_once()
-    assert mock_backfill.call_args.args[2] == "AT0020000000000000000000100307151"
+    assert mock_backfill.call_args.args[2] == "AT0020000000000000001000000000002"
 
 
 async def test_backfill_service_invalid_config_entry_id(
@@ -608,21 +629,24 @@ async def test_entry_title_applied_on_setup_and_rename(
     _patch_aiohttp: AsyncMock,
     _patch_api: AsyncMock,
 ) -> None:
-    """Test the statistic takes the entry title on setup and again when the entry is renamed."""
+    """Test the statistics take the entry title on setup and again when the entry is renamed."""
     entry = _mock_entry()
     entry.add_to_hass(hass)
 
     with patch(PATCH_ADD_STATS) as mock_add:
         await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
-        assert [c.args[1]["name"] for c in mock_add.call_args_list] == ["Smart Meter"]
-        assert mock_add.call_args.args[2] == []
+        assert [c.args[1]["name"] for c in mock_add.call_args_list] == ["Smart Meter", "Smart Meter Leistung"]
+        assert all(c.args[2] == [] for c in mock_add.call_args_list)
+        mock_add.reset_mock()
 
         _ = hass.config_entries.async_update_entry(entry, title="Einspeisung")
         await hass.async_block_till_done()
 
-    assert mock_add.call_args.args[1]["name"] == "Einspeisung"
-    assert mock_add.call_args.args[1]["statistic_id"] == statistic_id_for(MOCK_METER_ID)
+    assert [(c.args[1]["statistic_id"], c.args[1]["name"]) for c in mock_add.call_args_list] == [
+        (statistic_id_for(MOCK_METER_ID), "Einspeisung"),
+        (f"{statistic_id_for(MOCK_METER_ID)}_demand", "Einspeisung Leistung"),
+    ]
 
 
 # -- config entry migration --

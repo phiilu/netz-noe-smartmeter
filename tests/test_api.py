@@ -258,6 +258,41 @@ class TestGetRaw:
 
         assert result == []
 
+    async def test_records_the_structure(self, mock_session: MagicMock, api: NetzNoeApi) -> None:
+        """Test the Raw structure is kept for diagnostics: each list of records with its fields as columns, no IDs."""
+        records = [
+            {"MeasuredValue": 0.1, "PeakDemand": 0.4, "Endtime": "2025-01-01T00:15:00", "EC_ID": "AT00X"},
+            {"MeasuredValue": 0.2, "PeakDemand": None, "Endtime": "2025-01-01T00:30:00", "EC_ID": None},
+        ]
+        mock_session.get = MagicMock(return_value=_mock_response(200, [records, records[:1]]))
+
+        _ = await api.get_raw("meter1", date(2025, 1, 1), date(2025, 1, 2))
+
+        assert api.response_shapes == {
+            "ConsumptionRecord/Raw": [
+                {
+                    "EC_ID": "2 values, 1 set",
+                    "Endtime": "2 values, 2 set",
+                    "MeasuredValue": "2 values, 2 set, min 0.100, max 0.200, sum 0.300",
+                    "PeakDemand": "2 values, 1 set, min 0.400, max 0.400, sum 0.400",
+                },
+                {
+                    "EC_ID": "1 values, 1 set",
+                    "Endtime": "1 values, 1 set",
+                    "MeasuredValue": "1 values, 1 set, min 0.100, max 0.100, sum 0.100",
+                    "PeakDemand": "1 values, 1 set, min 0.400, max 0.400, sum 0.400",
+                },
+            ]
+        }
+
+    async def test_records_no_structure_when_told(self, mock_session: MagicMock, api: NetzNoeApi) -> None:
+        """Test requests outside the poll, like the backfill's, leave the recorded structure alone."""
+        mock_session.get = MagicMock(return_value=_mock_response(200, [[{"MeasuredValue": 0.1}]]))
+
+        _ = await api.get_raw("meter1", date(2025, 1, 1), date(2025, 1, 2), record_shape=False)
+
+        assert api.response_shapes == {}
+
 
 class TestGetWeekAndYear:
     """Tests for get_week and get_year methods."""

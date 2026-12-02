@@ -6,10 +6,12 @@ from datetime import UTC, date, datetime
 from typing import cast
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
+import pytest
 from homeassistant.components.sensor import SensorStateClass
 from homeassistant.util import dt as dt_util
 
 from custom_components.netz_noe_smartmeter.coordinator import BackfillProgress, EnergyCommunitySplit, NetzNoeData
+from custom_components.netz_noe_smartmeter.demand import Peak
 from custom_components.netz_noe_smartmeter.sensor import (
     ENERGY_COMMUNITY_SENSORS,
     NetzNoeBackfillStatusSensor,
@@ -17,9 +19,12 @@ from custom_components.netz_noe_smartmeter.sensor import (
     NetzNoeEnergyCommunitySensor,
     NetzNoeLastUpdatedSensor,
     NetzNoeMonthlyConsumptionSensor,
+    NetzNoeMonthlyPeakDemandSensor,
+    NetzNoeMonthlyPeakDemandTimeSensor,
     NetzNoeSensorBase,
     NetzNoeWeeklyConsumptionSensor,
     NetzNoeYearlyConsumptionSensor,
+    _restored_peak,
 )
 
 
@@ -193,6 +198,35 @@ class TestYearlyAttributes:
         """Test attributes return None when no coordinator data."""
         sensor = _make_sensor(NetzNoeYearlyConsumptionSensor, None)
         assert sensor.extra_state_attributes is None
+
+
+class TestMonthlyPeakDemandSensors:
+    """Tests for the monthly peak demand and its time sensor."""
+
+    def test_values(self) -> None:
+        """Test both sensors read the current month's peak from coordinator data."""
+        peak_time = datetime(2026, 3, 4, 18, 15, tzinfo=UTC)
+        data = NetzNoeData(monthly_peak=Peak(3.2, peak_time))
+        assert _make_sensor(NetzNoeMonthlyPeakDemandSensor, data).native_value == 3.2
+        assert _make_sensor(NetzNoeMonthlyPeakDemandTimeSensor, data).native_value == peak_time
+
+    def test_none_without_data(self) -> None:
+        """Test both sensors are None without coordinator data."""
+        assert _make_sensor(NetzNoeMonthlyPeakDemandSensor, None).native_value is None
+        assert _make_sensor(NetzNoeMonthlyPeakDemandTimeSensor, None).native_value is None
+
+
+@pytest.mark.parametrize(
+    "stored",
+    [
+        pytest.param({"native_value": 2.832, "native_unit_of_measurement": "kW"}, id="stored_before_the_peak"),
+        pytest.param({"peak": {"demand": "2.832", "start": "2026-11-02T21:45:00+00:00"}}, id="demand_not_a_number"),
+        pytest.param({"peak": {"demand": 2.832, "start": "not a time"}}, id="start_not_a_time"),
+    ],
+)
+def test_restored_peak_ignores_what_it_cant_read(stored: dict[str, object]) -> None:
+    """Test a peak sensor restores no peak from stored data without a readable one."""
+    assert _restored_peak(stored) is None
 
 
 class TestLastUpdatedSensor:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Awaitable, Callable
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from functools import partial
@@ -28,6 +29,7 @@ from custom_components.netz_noe_smartmeter.api import (
 )
 from custom_components.netz_noe_smartmeter.const import CONF_STATISTIC_ID, DOMAIN, LEGACY_STATISTIC_ID
 from custom_components.netz_noe_smartmeter.statistics import (
+    BackfillResult,
     EnergyCommunityDay,
     _aggregate_to_hourly,
     _build_metadata,
@@ -35,11 +37,13 @@ from custom_components.netz_noe_smartmeter.statistics import (
     _get_last_sum_and_end,
     _parse_raw_to_intervals,
     async_apply_statistic_names,
+    async_backfill_demand_statistics,
     async_backfill_energy_community_statistics,
     async_backfill_statistics,
     async_get_statistics_diagnostics,
     async_import_energy_community_statistics,
     async_import_raw_statistics,
+    async_imported_until,
     async_statistic_has_data,
     energy_community_day,
     statistic_id_for,
@@ -49,6 +53,8 @@ from .common import MockConfigEntry, async_wait_recording_done
 from .conftest import MOCK_METER_ID
 
 STATISTIC_ID = statistic_id_for("meter1")
+
+type Backfill = Callable[..., Awaitable[BackfillResult]]
 
 # ---------------------------------------------------------------------------
 # _build_metadata
@@ -348,7 +354,9 @@ async def test_import_raw_no_new_data(hass: HomeAssistant) -> None:
 # ---------------------------------------------------------------------------
 
 
-async def test_detect_earliest_data_found() -> None:
+async def test_detect_earliest_data_found(
+    freezer: FrozenDateTimeFactory,
+) -> None:
     """Test auto-detection finds first year/month with data."""
     api = MagicMock()
     # Year 2023: no data; Year 2024: has data in March
@@ -368,12 +376,8 @@ async def test_detect_earliest_data_found() -> None:
             "custom_components.netz_noe_smartmeter.statistics.asyncio.sleep",
             new_callable=AsyncMock,
         ),
-        patch(
-            "custom_components.netz_noe_smartmeter.statistics.date",
-        ) as mock_date,
     ):
-        mock_date.today.return_value = date(2025, 6, 1)
-        mock_date.side_effect = lambda *args, **kwargs: date(*args, **kwargs)
+        freezer.move_to(datetime(2025, 6, 1, 12, tzinfo=dt_util.get_default_time_zone()))
         result = await _detect_earliest_data(api, "meter1")
 
     assert result == (2024, 3)
@@ -381,7 +385,9 @@ async def test_detect_earliest_data_found() -> None:
     assert all(call.kwargs == {"record_shape": False} for call in api.get_year.call_args_list)
 
 
-async def test_detect_earliest_data_not_found() -> None:
+async def test_detect_earliest_data_not_found(
+    freezer: FrozenDateTimeFactory,
+) -> None:
     """Test auto-detection returns None when no year has data."""
     api = MagicMock()
     api.get_year = AsyncMock(return_value={"values": [None] * 12})
@@ -391,18 +397,16 @@ async def test_detect_earliest_data_not_found() -> None:
             "custom_components.netz_noe_smartmeter.statistics.asyncio.sleep",
             new_callable=AsyncMock,
         ),
-        patch(
-            "custom_components.netz_noe_smartmeter.statistics.date",
-        ) as mock_date,
     ):
-        mock_date.today.return_value = date(2016, 1, 1)
-        mock_date.side_effect = lambda *args, **kwargs: date(*args, **kwargs)
+        freezer.move_to(datetime(2016, 1, 1, 12, tzinfo=dt_util.get_default_time_zone()))
         result = await _detect_earliest_data(api, "meter1")
 
     assert result is None
 
 
-async def test_detect_earliest_data_rate_limit_backs_off() -> None:
+async def test_detect_earliest_data_rate_limit_backs_off(
+    freezer: FrozenDateTimeFactory,
+) -> None:
     """Test that 429 rate limit triggers exponential backoff and retries."""
     api = MagicMock()
     call_count = 0
@@ -426,12 +430,8 @@ async def test_detect_earliest_data_rate_limit_backs_off() -> None:
             "custom_components.netz_noe_smartmeter.statistics.asyncio.sleep",
             side_effect=_capture_sleep,
         ),
-        patch(
-            "custom_components.netz_noe_smartmeter.statistics.date",
-        ) as mock_date,
     ):
-        mock_date.today.return_value = date(2017, 6, 1)
-        mock_date.side_effect = lambda *args, **kwargs: date(*args, **kwargs)
+        freezer.move_to(datetime(2017, 6, 1, 12, tzinfo=dt_util.get_default_time_zone()))
         result = await _detect_earliest_data(api, "meter1")
 
     # Should still find data in 2016 after the 2015 rate limit
@@ -440,7 +440,9 @@ async def test_detect_earliest_data_rate_limit_backs_off() -> None:
     assert 6 in sleep_delays
 
 
-async def test_detect_earliest_data_api_error_skips() -> None:
+async def test_detect_earliest_data_api_error_skips(
+    freezer: FrozenDateTimeFactory,
+) -> None:
     """Test that API errors for individual years are skipped."""
     api = MagicMock()
     call_count = 0
@@ -459,12 +461,8 @@ async def test_detect_earliest_data_api_error_skips() -> None:
             "custom_components.netz_noe_smartmeter.statistics.asyncio.sleep",
             new_callable=AsyncMock,
         ),
-        patch(
-            "custom_components.netz_noe_smartmeter.statistics.date",
-        ) as mock_date,
     ):
-        mock_date.today.return_value = date(2017, 6, 1)
-        mock_date.side_effect = lambda *args, **kwargs: date(*args, **kwargs)
+        freezer.move_to(datetime(2017, 6, 1, 12, tzinfo=dt_util.get_default_time_zone()))
         result = await _detect_earliest_data(api, "meter1")
 
     assert result == (2016, 1)
@@ -497,7 +495,9 @@ async def test_detect_earliest_data_portal_down_propagates(error: NetzNoeApiErro
 # ---------------------------------------------------------------------------
 
 
-async def test_backfill_with_start_year(hass: HomeAssistant, caplog: pytest.LogCaptureFixture) -> None:
+async def test_backfill_with_start_year(
+    freezer: FrozenDateTimeFactory, hass: HomeAssistant, caplog: pytest.LogCaptureFixture
+) -> None:
     """Test backfill with explicit start year fetches chunks and imports."""
     caplog.set_level(logging.INFO, logger="custom_components.netz_noe_smartmeter")
     raw_records = [
@@ -514,13 +514,9 @@ async def test_backfill_with_start_year(hass: HomeAssistant, caplog: pytest.LogC
         ),
         patch(PATCH_ADD_STATS) as mock_add,
         patch(PATCH_GET_INSTANCE) as mock_inst,
-        patch(
-            "custom_components.netz_noe_smartmeter.statistics.date",
-        ) as mock_date,
     ):
         _mock_clear_statistics_done(mock_inst)
-        mock_date.today.return_value = date(2025, 1, 15)
-        mock_date.side_effect = lambda *args, **kwargs: date(*args, **kwargs)
+        freezer.move_to(datetime(2025, 1, 15, 12, tzinfo=dt_util.get_default_time_zone()))
         result = await async_backfill_statistics(hass, api, "meter1", start_year=2025)
 
     assert "total_entries" in result
@@ -529,7 +525,7 @@ async def test_backfill_with_start_year(hass: HomeAssistant, caplog: pytest.LogC
     assert "meter1" not in caplog.text
 
 
-async def test_backfill_auto_detect(hass: HomeAssistant) -> None:
+async def test_backfill_auto_detect(freezer: FrozenDateTimeFactory, hass: HomeAssistant) -> None:
     """Test backfill with auto-detection of start date."""
     raw_records = [
         {"MeasuredValue": 1.0, "Endtime": "2025-01-01T10:15:00+00:00"},
@@ -546,20 +542,16 @@ async def test_backfill_auto_detect(hass: HomeAssistant) -> None:
         ),
         patch(PATCH_ADD_STATS),
         patch(PATCH_GET_INSTANCE) as mock_inst,
-        patch(
-            "custom_components.netz_noe_smartmeter.statistics.date",
-        ) as mock_date,
     ):
         _mock_clear_statistics_done(mock_inst)
-        mock_date.today.return_value = date(2025, 1, 15)
-        mock_date.side_effect = lambda *args, **kwargs: date(*args, **kwargs)
+        freezer.move_to(datetime(2025, 1, 15, 12, tzinfo=dt_util.get_default_time_zone()))
         result = await async_backfill_statistics(hass, api, "meter1")
 
     assert "total_entries" in result
     assert result.get("total_kwh") == pytest.approx(1.0)
 
 
-async def test_backfill_auto_detect_no_data(hass: HomeAssistant) -> None:
+async def test_backfill_auto_detect_no_data(freezer: FrozenDateTimeFactory, hass: HomeAssistant) -> None:
     """Test backfill returns error when auto-detect finds nothing."""
     api = MagicMock()
     api.get_year = AsyncMock(return_value={"values": [None] * 12})
@@ -569,19 +561,16 @@ async def test_backfill_auto_detect_no_data(hass: HomeAssistant) -> None:
             "custom_components.netz_noe_smartmeter.statistics.asyncio.sleep",
             new_callable=AsyncMock,
         ),
-        patch(
-            "custom_components.netz_noe_smartmeter.statistics.date",
-        ) as mock_date,
     ):
-        mock_date.today.return_value = date(2016, 1, 1)
-        mock_date.side_effect = lambda *args, **kwargs: date(*args, **kwargs)
+        freezer.move_to(datetime(2016, 1, 1, 12, tzinfo=dt_util.get_default_time_zone()))
         result = await async_backfill_statistics(hass, api, "meter1")
 
     assert "error" in result
     assert "No historical data" in result["error"]
 
 
-async def test_backfill_no_raw_data(hass: HomeAssistant) -> None:
+@pytest.mark.parametrize("backfill", [async_backfill_statistics, async_backfill_demand_statistics])
+async def test_backfill_no_raw_data(freezer: FrozenDateTimeFactory, hass: HomeAssistant, backfill: Backfill) -> None:
     """Test backfill returns error when API returns no raw records."""
     api = MagicMock()
     api.get_raw = AsyncMock(return_value=[])
@@ -592,20 +581,19 @@ async def test_backfill_no_raw_data(hass: HomeAssistant) -> None:
             new_callable=AsyncMock,
         ),
         patch(PATCH_ADD_STATS) as mock_add,
-        patch(
-            "custom_components.netz_noe_smartmeter.statistics.date",
-        ) as mock_date,
     ):
-        mock_date.today.return_value = date(2025, 1, 15)
-        mock_date.side_effect = lambda *args, **kwargs: date(*args, **kwargs)
-        result = await async_backfill_statistics(hass, api, "meter1", start_year=2025)
+        freezer.move_to(datetime(2025, 1, 15, 12, tzinfo=dt_util.get_default_time_zone()))
+        result = await backfill(hass, api, "meter1", start_year=2025)
 
     assert "error" in result
     assert "No raw data" in result["error"]
     mock_add.assert_not_called()
 
 
-async def test_backfill_progress_callback_reports_running_and_clearing(hass: HomeAssistant) -> None:
+@pytest.mark.parametrize("backfill", [async_backfill_statistics, async_backfill_demand_statistics])
+async def test_backfill_progress_callback_reports_running_and_clearing(
+    freezer: FrozenDateTimeFactory, hass: HomeAssistant, backfill: Backfill
+) -> None:
     """Test backfill progress callback is emitted during fetch and clear phases."""
     raw_records = [
         {"MeasuredValue": 0.5, "Endtime": "2025-01-01T10:15:00+00:00"},
@@ -625,14 +613,10 @@ async def test_backfill_progress_callback_reports_running_and_clearing(hass: Hom
         ),
         patch(PATCH_ADD_STATS),
         patch(PATCH_GET_INSTANCE) as mock_inst,
-        patch(
-            "custom_components.netz_noe_smartmeter.statistics.date",
-        ) as mock_date,
     ):
         _mock_clear_statistics_done(mock_inst)
-        mock_date.today.return_value = date(2025, 1, 15)
-        mock_date.side_effect = lambda *args, **kwargs: date(*args, **kwargs)
-        result = await async_backfill_statistics(
+        freezer.move_to(datetime(2025, 1, 15, 12, tzinfo=dt_util.get_default_time_zone()))
+        result = await backfill(
             hass,
             api,
             "meter1",
@@ -645,11 +629,11 @@ async def test_backfill_progress_callback_reports_running_and_clearing(hass: Hom
     assert any(event[0] == "clearing" for event in progress_events)
 
 
-async def test_backfill_chunk_error_continues(hass: HomeAssistant) -> None:
+async def test_backfill_chunk_error_continues(freezer: FrozenDateTimeFactory, hass: HomeAssistant) -> None:
     """Test backfill continues when individual chunks fail."""
     call_count = 0
 
-    async def _get_raw(meter_id, start, end):
+    async def _get_raw(meter_id, start, end, *, record_shape=True):
         nonlocal call_count
         call_count += 1
         if call_count == 1:
@@ -666,13 +650,9 @@ async def test_backfill_chunk_error_continues(hass: HomeAssistant) -> None:
         ),
         patch(PATCH_ADD_STATS) as mock_add,
         patch(PATCH_GET_INSTANCE) as mock_inst,
-        patch(
-            "custom_components.netz_noe_smartmeter.statistics.date",
-        ) as mock_date,
     ):
         _mock_clear_statistics_done(mock_inst)
-        mock_date.today.return_value = date(2025, 3, 1)
-        mock_date.side_effect = lambda *args, **kwargs: date(*args, **kwargs)
+        freezer.move_to(datetime(2025, 3, 1, 12, tzinfo=dt_util.get_default_time_zone()))
         result = await async_backfill_statistics(hass, api, "meter1", start_year=2025)
 
     # First chunk failed, but later chunk(s) succeeded
@@ -680,11 +660,11 @@ async def test_backfill_chunk_error_continues(hass: HomeAssistant) -> None:
     mock_add.assert_called_once()
 
 
-async def test_backfill_rate_limit_retries_same_chunk(hass: HomeAssistant) -> None:
+async def test_backfill_rate_limit_retries_same_chunk(freezer: FrozenDateTimeFactory, hass: HomeAssistant) -> None:
     """Test backfill retries the same chunk after a 429 rate limit with exponential backoff."""
     call_count = 0
 
-    async def _get_raw(meter_id, start, end):
+    async def _get_raw(meter_id, start, end, *, record_shape=True):
         nonlocal call_count
         call_count += 1
         if call_count == 1:
@@ -706,13 +686,9 @@ async def test_backfill_rate_limit_retries_same_chunk(hass: HomeAssistant) -> No
         ),
         patch(PATCH_ADD_STATS) as mock_add,
         patch(PATCH_GET_INSTANCE) as mock_inst,
-        patch(
-            "custom_components.netz_noe_smartmeter.statistics.date",
-        ) as mock_date,
     ):
         _mock_clear_statistics_done(mock_inst)
-        mock_date.today.return_value = date(2025, 1, 15)
-        mock_date.side_effect = lambda *args, **kwargs: date(*args, **kwargs)
+        freezer.move_to(datetime(2025, 1, 15, 12, tzinfo=dt_util.get_default_time_zone()))
         result = await async_backfill_statistics(hass, api, "meter1", start_year=2025)
 
     # Should have retried and succeeded
@@ -724,7 +700,10 @@ async def test_backfill_rate_limit_retries_same_chunk(hass: HomeAssistant) -> No
     assert call_count >= 2
 
 
-async def test_backfill_chunk_error_after_retries_returns_error(hass: HomeAssistant) -> None:
+@pytest.mark.parametrize("backfill", [async_backfill_statistics, async_backfill_demand_statistics])
+async def test_backfill_chunk_error_after_retries_returns_error(
+    freezer: FrozenDateTimeFactory, hass: HomeAssistant, backfill: Backfill
+) -> None:
     """Test backfill returns an error if a chunk keeps failing after retries."""
     api = MagicMock()
     api.get_raw = AsyncMock(side_effect=NetzNoeApiError("timeout"))
@@ -735,17 +714,13 @@ async def test_backfill_chunk_error_after_retries_returns_error(hass: HomeAssist
             new_callable=AsyncMock,
         ),
         patch(PATCH_ADD_STATS) as mock_add,
-        patch(
-            "custom_components.netz_noe_smartmeter.statistics.date",
-        ) as mock_date,
     ):
-        mock_date.today.return_value = date(2025, 1, 15)
-        mock_date.side_effect = lambda *args, **kwargs: date(*args, **kwargs)
-        result = await async_backfill_statistics(hass, api, "meter1", start_year=2025)
+        freezer.move_to(datetime(2025, 1, 15, 12, tzinfo=dt_util.get_default_time_zone()))
+        result = await backfill(hass, api, "meter1", start_year=2025)
 
     error = result.get("error")
     assert error is not None
-    assert "Backfill failed for chunk" in error
+    assert "Raw data for 2025-01-01 to 2025-01-15 failed after 3 retries" in error
     assert api.get_raw.await_count == 3
     mock_add.assert_not_called()
 
@@ -769,7 +744,16 @@ async def test_backfill_auth_error_is_not_retried(hass: HomeAssistant) -> None:
     mock_add.assert_not_called()
 
 
-async def test_backfill_clear_timeout_returns_error(hass: HomeAssistant) -> None:
+@pytest.mark.parametrize(
+    ("backfill", "error"),
+    [
+        (async_backfill_statistics, "Failed to clear existing statistics"),
+        (async_backfill_demand_statistics, "Failed to clear existing demand statistics"),
+    ],
+)
+async def test_backfill_clear_timeout_returns_error(
+    freezer: FrozenDateTimeFactory, hass: HomeAssistant, backfill: Backfill, error: str
+) -> None:
     """Test backfill returns an error if clear statistics times out."""
     raw_records = [
         {"MeasuredValue": 0.5, "Endtime": "2025-01-01T10:15:00+00:00"},
@@ -788,20 +772,16 @@ async def test_backfill_clear_timeout_returns_error(hass: HomeAssistant) -> None
             "custom_components.netz_noe_smartmeter.statistics.BACKFILL_CLEAR_CONFIRM_TIMEOUT_SECONDS",
             0,
         ),
-        patch(
-            "custom_components.netz_noe_smartmeter.statistics.date",
-        ) as mock_date,
     ):
         recorder = MagicMock()
         recorder.async_clear_statistics.return_value = None
         recorder.async_block_till_done = AsyncMock(return_value=None)
         mock_inst.return_value = recorder
 
-        mock_date.today.return_value = date(2025, 1, 15)
-        mock_date.side_effect = lambda *args, **kwargs: date(*args, **kwargs)
-        result = await async_backfill_statistics(hass, api, "meter1", start_year=2025)
+        freezer.move_to(datetime(2025, 1, 15, 12, tzinfo=dt_util.get_default_time_zone()))
+        result = await backfill(hass, api, "meter1", start_year=2025)
 
-    assert result.get("error") == "Failed to clear existing statistics"
+    assert result.get("error") == error
     mock_add.assert_not_called()
 
 
@@ -841,6 +821,13 @@ async def test_statistic_has_data(hass: HomeAssistant) -> None:
     assert await async_statistic_has_data(hass, STATISTIC_ID) is True
 
 
+async def test_imported_until_without_demand_rows_is_where_the_consumption_ends(hass: HomeAssistant) -> None:
+    """Test the demand statistic, empty right after an upgrade, doesn't stop the consumption catching up."""
+    assert await async_imported_until(hass, "meter1") is None
+    await _add_statistics(hass)
+    assert await async_imported_until(hass, "meter1") == datetime(2025, 1, 15, 11, tzinfo=UTC)
+
+
 async def test_statistics_diagnostics(hass: HomeAssistant) -> None:
     """Test diagnostics report the meter's statistic."""
     await _add_statistics(hass)
@@ -849,6 +836,7 @@ async def test_statistics_diagnostics(hass: HomeAssistant) -> None:
         "statistic_id": STATISTIC_ID,
         "last_sum": 1.5,
         "last_end": "2025-01-15T11:00:00+00:00",
+        "demand": {"statistic_id": f"{STATISTIC_ID}_demand", "last_sum": 0.0, "last_end": None},
         "energy_community": {
             key: {"statistic_id": f"{STATISTIC_ID}_{key}", "last_sum": 0.0, "last_end": None}
             for key in ("self_coverage", "grid_leftover")
