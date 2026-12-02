@@ -18,6 +18,8 @@ from .api import RawRecord
 
 SLOT = timedelta(minutes=15)
 
+type PeakPeriod = Literal["day", "month"]
+
 
 @dataclass(frozen=True)
 class Peak:
@@ -53,8 +55,15 @@ def demand_from_raw(records: list[RawRecord]) -> dict[datetime, float]:
     return demand
 
 
+def period_bounds(period: PeakPeriod, first: date, last: date) -> tuple[date, date]:
+    """Return the first day of first's day or month and the day after last's ends."""
+    if period == "day":
+        return first, last + timedelta(days=1)
+    return first.replace(day=1), (last.replace(day=1) + timedelta(days=32)).replace(day=1)
+
+
 def period_peaks(
-    demand: Mapping[datetime, float], period: Literal["day", "month"], first: date, last: date
+    demand: Mapping[datetime, float], period: PeakPeriod, first: date, last: date
 ) -> list[tuple[date, Peak]]:
     """Return the first day and the peak of each local day or month from first to last that has data.
 
@@ -64,10 +73,8 @@ def period_peaks(
     def period_of(day: date) -> date:
         return day if period == "day" else day.replace(day=1)
 
-    after_last = (
-        last + timedelta(days=1) if period == "day" else (last.replace(day=1) + timedelta(days=32)).replace(day=1)
-    )
-    start = dt_util.as_utc(dt_util.start_of_local_day(period_of(first)))
+    period_first, after_last = period_bounds(period, first, last)
+    start = dt_util.as_utc(dt_util.start_of_local_day(period_first))
     end = dt_util.as_utc(dt_util.start_of_local_day(after_last))
     highest: dict[date, tuple[float, datetime]] = {}
     for slot, kw in demand.items():
@@ -88,6 +95,8 @@ def hourly_demand(demand: Mapping[datetime, float]) -> list[StatisticData]:
     for slot in sorted(demand):
         hours.setdefault(slot.replace(minute=0, second=0, microsecond=0), []).append(demand[slot])
     return [
-        StatisticData(start=hour, mean=round(sum(values) / len(values), 3), min=min(values), max=max(values))
+        StatisticData(
+            start=hour, mean=round(sum(values) / len(values), 3), min=round(min(values), 3), max=round(max(values), 3)
+        )
         for hour, values in hours.items()
     ]

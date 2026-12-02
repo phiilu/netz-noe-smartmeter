@@ -443,7 +443,7 @@ async def _detect_earliest_data(
     Returns (year, month) or None if no data found.
     """
     delay = BACKFILL_DELAY_SECONDS
-    for year in range(EARLIEST_DATA_YEAR, date.today().year + 1):
+    for year in range(EARLIEST_DATA_YEAR, dt_util.now().date().year + 1):
         try:
             year_data = await api.get_year(meter_id, year, record_shape=False)
             monthly = year_data.get("values") or []
@@ -603,8 +603,8 @@ async def _async_fetch_backfill_history[V](
             return "No historical data found"
         start_date = date(result[0], result[1], 1)
 
-    _LOGGER.info("Backfilling from %s to %s", start_date, date.today())
-    return await async_fetch_raw_history(api, meter_id, start_date, date.today(), parse, progress_callback)
+    _LOGGER.info("Backfilling from %s to %s", start_date, dt_util.now().date())
+    return await async_fetch_raw_history(api, meter_id, start_date, dt_util.now().date(), parse, progress_callback)
 
 
 async def async_backfill_statistics(

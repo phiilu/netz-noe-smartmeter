@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable
 from datetime import date, timedelta
 from enum import StrEnum
-from typing import TYPE_CHECKING, Final, Literal, NotRequired, TypedDict, cast
+from typing import TYPE_CHECKING, Final, NotRequired, TypedDict, cast
 
 if TYPE_CHECKING:
     import probatio as vol
@@ -24,7 +24,7 @@ from homeassistant.util import dt as dt_util
 from .api import NetzNoeApiError
 from .const import DOMAIN
 from .coordinator import NetzNoeConfigEntry, NetzNoeCoordinator
-from .demand import demand_from_raw, period_peaks
+from .demand import PeakPeriod, demand_from_raw, period_bounds, period_peaks
 from .sensor import SIGNAL_BACKFILL_PROGRESS
 from .statistics import (
     BackfillResult,
@@ -71,7 +71,7 @@ class _PeakDemandCall(TypedDict):
     config_entry_id: NotRequired[str]
     start: date
     end: NotRequired[date]
-    period: Literal["day", "month"]
+    period: PeakPeriod
 
 
 @callback
@@ -168,9 +168,7 @@ def async_setup_services(hass: HomeAssistant) -> None:
         coord = _get_loaded_entry(hass, call_data.get(ATTR_CONFIG_ENTRY_ID)).runtime_data
 
         period = call_data[ATTR_PERIOD]
-        fetch_first, after_last = first, last + timedelta(days=1)
-        if period == "month":
-            fetch_first, after_last = first.replace(day=1), (last.replace(day=1) + timedelta(days=32)).replace(day=1)
+        fetch_first, after_last = period_bounds(period, first, last)
         try:
             history = await async_fetch_raw_history(
                 coord.api, coord.meter_id, fetch_first, min(after_last, today), demand_from_raw

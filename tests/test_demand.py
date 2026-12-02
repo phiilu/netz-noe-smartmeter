@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 
 import pytest
 from homeassistant.core import HomeAssistant
@@ -82,3 +82,11 @@ def test_hourly_demand_with_a_missing_slot() -> None:
         {"start": datetime(2026, 12, 1, 14, tzinfo=UTC), "mean": 1.0, "min": 0.4, "max": 1.6},
         {"start": datetime(2026, 12, 1, 15, tzinfo=UTC), "mean": 0.2, "min": 0.2, "max": 0.2},
     ]
+
+
+def test_hourly_demand_rounds_like_the_peaks() -> None:
+    """Test the hour's lowest and highest demand carry no float noise into the statistic."""
+    hour = datetime(2026, 12, 1, 14, tzinfo=UTC)
+    rows = hourly_demand({hour: 0.1 + 0.2, hour + timedelta(minutes=15): 0.1 * 3})
+
+    assert [(row["mean"], row["min"], row["max"]) for row in rows] == [(0.3, 0.3, 0.3)]
