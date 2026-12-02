@@ -120,6 +120,18 @@ def energy_community_values(response: EnergyCommunityValues) -> tuple[list[float
     return response.get("selfCoverageValues") or [], response.get("gridUsageLeftoverValues") or []
 
 
+def _describe_client_error(err: aiohttp.ClientError) -> str:
+    """Return what went wrong without the request URL, whose query carries the meter id.
+
+    aiohttp puts the URL into the text of response errors and connection timeouts.
+    """
+    if isinstance(err, aiohttp.ClientResponseError):
+        return f"{type(err).__name__} {err.status}: {err.message}"
+    if isinstance(err, aiohttp.ClientOSError) and err.strerror:
+        return f"{type(err).__name__}: {err.strerror}"
+    return type(err).__name__
+
+
 def _total_entry(data: object, endpoint: str) -> dict[str, object]:
     """Return the meter's total from a consumption response.
 
@@ -208,7 +220,7 @@ class NetzNoeApi:
                     raise NetzNoeMaintenanceError(_MAINTENANCE_MESSAGE)
                 raise NetzNoeLoginError(f"Login failed with status {resp.status}")
         except aiohttp.ClientError as err:
-            raise NetzNoeLoginError(f"Connection error during login: {err}") from err
+            raise NetzNoeLoginError(f"Connection error during login: {_describe_client_error(err)}") from err
 
     async def logout(self) -> None:
         """Logout from the portal."""
@@ -273,7 +285,7 @@ class NetzNoeApi:
                     raise NetzNoeApiError(f"API error {resp.status} for {endpoint}")
                 return cast(object, await resp.json())
         except aiohttp.ClientError as err:
-            raise NetzNoeApiError(f"Connection error for {endpoint}: {err}") from err
+            raise NetzNoeApiError(f"Connection error for {endpoint}: {_describe_client_error(err)}") from err
 
     async def _get_total(self, endpoint: str, params: dict[str, str], *, record_shape: bool) -> dict[str, object]:
         """Fetch a consumption endpoint and return the meter's total.
