@@ -10,8 +10,8 @@ from homeassistant.components import diagnostics
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
 from homeassistant.core import HomeAssistant
 
-from . import NetzNoeConfigEntry
 from .const import CONF_METER_ID, CONF_STATISTIC_ID
+from .coordinator import NetzNoeConfigEntry
 from .statistics import async_get_statistics_diagnostics
 
 TO_REDACT = {CONF_METER_ID, CONF_PASSWORD, CONF_STATISTIC_ID, CONF_USERNAME}

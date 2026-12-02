@@ -63,6 +63,7 @@ async def test_diagnostics_with_data(hass: HomeAssistant) -> None:
     empty_statistic = {"statistic_id": "**REDACTED**", "last_sum": 0.0, "last_end": None}
     assert result["statistics"] == {
         **empty_statistic,
+        "demand": empty_statistic,
         "energy_community": {"self_coverage": empty_statistic, "grid_leftover": empty_statistic},
     }
     coordinator_data = result["coordinator_data"]

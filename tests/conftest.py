@@ -2,13 +2,20 @@
 
 from __future__ import annotations
 
-from collections.abc import Generator
+from collections.abc import AsyncGenerator, Generator
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from freezegun.api import FrozenDateTimeFactory
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
+from homeassistant.core import HomeAssistant
 
-from custom_components.netz_noe_smartmeter.const import CONF_METER_ID
+from custom_components.netz_noe_smartmeter.const import CONF_METER_ID, DOMAIN
+
+from .common import MockConfigEntry
+from .fake_portal import FakePortal
+from .simulation import TIME_ZONE, Simulation
 
 MOCK_METER_ID = "AT0020000000000000001000000654321"
 
@@ -82,6 +89,33 @@ def auto_enable_custom_integrations(
     enable_custom_integrations: None,
 ) -> None:
     """Enable custom integrations and recorder for all tests."""
+
+
+@pytest.fixture
+def portal() -> FakePortal:
+    """Return the fake portal a simulation runs against."""
+    return FakePortal()
+
+
+@pytest.fixture
+async def sim(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory, portal: FakePortal, request: pytest.FixtureRequest
+) -> AsyncGenerator[Simulation]:
+    """Return a simulation of the integration against the fake portal.
+
+    Its timeline shows in the report of a failed test, and of every test with -rA.
+    """
+    entry = MockConfigEntry(domain=DOMAIN, title="Smart Meter", data=dict(MOCK_CONFIG_DATA), unique_id=MOCK_METER_ID)
+    await hass.config.async_set_time_zone(TIME_ZONE)
+    simulation = Simulation(hass, freezer, portal, entry)
+    with (
+        patch("custom_components.netz_noe_smartmeter.NetzNoeApi", return_value=portal),
+        patch("custom_components.netz_noe_smartmeter.statistics.BACKFILL_DELAY_SECONDS", 0),
+    ):
+        yield simulation
+        if simulation.entry.state is ConfigEntryState.LOADED:
+            assert await hass.config_entries.async_unload(simulation.entry.entry_id)
+    request.node.add_report_section("teardown", "timeline", simulation.report())
 
 
 @pytest.fixture

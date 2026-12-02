@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Awaitable, Callable
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from functools import partial
@@ -28,6 +29,7 @@ from custom_components.netz_noe_smartmeter.api import (
 )
 from custom_components.netz_noe_smartmeter.const import CONF_STATISTIC_ID, DOMAIN, LEGACY_STATISTIC_ID
 from custom_components.netz_noe_smartmeter.statistics import (
+    BackfillResult,
     EnergyCommunityDay,
     _aggregate_to_hourly,
     _build_metadata,
@@ -35,11 +37,13 @@ from custom_components.netz_noe_smartmeter.statistics import (
     _get_last_sum_and_end,
     _parse_raw_to_intervals,
     async_apply_statistic_names,
+    async_backfill_demand_statistics,
     async_backfill_energy_community_statistics,
     async_backfill_statistics,
     async_get_statistics_diagnostics,
     async_import_energy_community_statistics,
     async_import_raw_statistics,
+    async_imported_until,
     async_statistic_has_data,
     energy_community_day,
     statistic_id_for,
@@ -49,6 +53,8 @@ from .common import MockConfigEntry, async_wait_recording_done
 from .conftest import MOCK_METER_ID
 
 STATISTIC_ID = statistic_id_for("meter1")
+
+type Backfill = Callable[..., Awaitable[BackfillResult]]
 
 # ---------------------------------------------------------------------------
 # _build_metadata
@@ -581,7 +587,8 @@ async def test_backfill_auto_detect_no_data(hass: HomeAssistant) -> None:
     assert "No historical data" in result["error"]
 
 
-async def test_backfill_no_raw_data(hass: HomeAssistant) -> None:
+@pytest.mark.parametrize("backfill", [async_backfill_statistics, async_backfill_demand_statistics])
+async def test_backfill_no_raw_data(hass: HomeAssistant, backfill: Backfill) -> None:
     """Test backfill returns error when API returns no raw records."""
     api = MagicMock()
     api.get_raw = AsyncMock(return_value=[])
@@ -598,14 +605,15 @@ async def test_backfill_no_raw_data(hass: HomeAssistant) -> None:
     ):
         mock_date.today.return_value = date(2025, 1, 15)
         mock_date.side_effect = lambda *args, **kwargs: date(*args, **kwargs)
-        result = await async_backfill_statistics(hass, api, "meter1", start_year=2025)
+        result = await backfill(hass, api, "meter1", start_year=2025)
 
     assert "error" in result
     assert "No raw data" in result["error"]
     mock_add.assert_not_called()
 
 
-async def test_backfill_progress_callback_reports_running_and_clearing(hass: HomeAssistant) -> None:
+@pytest.mark.parametrize("backfill", [async_backfill_statistics, async_backfill_demand_statistics])
+async def test_backfill_progress_callback_reports_running_and_clearing(hass: HomeAssistant, backfill: Backfill) -> None:
     """Test backfill progress callback is emitted during fetch and clear phases."""
     raw_records = [
         {"MeasuredValue": 0.5, "Endtime": "2025-01-01T10:15:00+00:00"},
@@ -632,7 +640,7 @@ async def test_backfill_progress_callback_reports_running_and_clearing(hass: Hom
         _mock_clear_statistics_done(mock_inst)
         mock_date.today.return_value = date(2025, 1, 15)
         mock_date.side_effect = lambda *args, **kwargs: date(*args, **kwargs)
-        result = await async_backfill_statistics(
+        result = await backfill(
             hass,
             api,
             "meter1",
@@ -649,7 +657,7 @@ async def test_backfill_chunk_error_continues(hass: HomeAssistant) -> None:
     """Test backfill continues when individual chunks fail."""
     call_count = 0
 
-    async def _get_raw(meter_id, start, end):
+    async def _get_raw(meter_id, start, end, *, record_shape=True):
         nonlocal call_count
         call_count += 1
         if call_count == 1:
@@ -684,7 +692,7 @@ async def test_backfill_rate_limit_retries_same_chunk(hass: HomeAssistant) -> No
     """Test backfill retries the same chunk after a 429 rate limit with exponential backoff."""
     call_count = 0
 
-    async def _get_raw(meter_id, start, end):
+    async def _get_raw(meter_id, start, end, *, record_shape=True):
         nonlocal call_count
         call_count += 1
         if call_count == 1:
@@ -724,7 +732,8 @@ async def test_backfill_rate_limit_retries_same_chunk(hass: HomeAssistant) -> No
     assert call_count >= 2
 
 
-async def test_backfill_chunk_error_after_retries_returns_error(hass: HomeAssistant) -> None:
+@pytest.mark.parametrize("backfill", [async_backfill_statistics, async_backfill_demand_statistics])
+async def test_backfill_chunk_error_after_retries_returns_error(hass: HomeAssistant, backfill: Backfill) -> None:
     """Test backfill returns an error if a chunk keeps failing after retries."""
     api = MagicMock()
     api.get_raw = AsyncMock(side_effect=NetzNoeApiError("timeout"))
@@ -741,11 +750,11 @@ async def test_backfill_chunk_error_after_retries_returns_error(hass: HomeAssist
     ):
         mock_date.today.return_value = date(2025, 1, 15)
         mock_date.side_effect = lambda *args, **kwargs: date(*args, **kwargs)
-        result = await async_backfill_statistics(hass, api, "meter1", start_year=2025)
+        result = await backfill(hass, api, "meter1", start_year=2025)
 
     error = result.get("error")
     assert error is not None
-    assert "Backfill failed for chunk" in error
+    assert "Raw data for 2025-01-01 to 2025-01-15 failed after 3 retries" in error
     assert api.get_raw.await_count == 3
     mock_add.assert_not_called()
 
@@ -769,7 +778,14 @@ async def test_backfill_auth_error_is_not_retried(hass: HomeAssistant) -> None:
     mock_add.assert_not_called()
 
 
-async def test_backfill_clear_timeout_returns_error(hass: HomeAssistant) -> None:
+@pytest.mark.parametrize(
+    ("backfill", "error"),
+    [
+        (async_backfill_statistics, "Failed to clear existing statistics"),
+        (async_backfill_demand_statistics, "Failed to clear existing demand statistics"),
+    ],
+)
+async def test_backfill_clear_timeout_returns_error(hass: HomeAssistant, backfill: Backfill, error: str) -> None:
     """Test backfill returns an error if clear statistics times out."""
     raw_records = [
         {"MeasuredValue": 0.5, "Endtime": "2025-01-01T10:15:00+00:00"},
@@ -799,9 +815,9 @@ async def test_backfill_clear_timeout_returns_error(hass: HomeAssistant) -> None
 
         mock_date.today.return_value = date(2025, 1, 15)
         mock_date.side_effect = lambda *args, **kwargs: date(*args, **kwargs)
-        result = await async_backfill_statistics(hass, api, "meter1", start_year=2025)
+        result = await backfill(hass, api, "meter1", start_year=2025)
 
-    assert result.get("error") == "Failed to clear existing statistics"
+    assert result.get("error") == error
     mock_add.assert_not_called()
 
 
@@ -841,6 +857,13 @@ async def test_statistic_has_data(hass: HomeAssistant) -> None:
     assert await async_statistic_has_data(hass, STATISTIC_ID) is True
 
 
+async def test_imported_until_without_demand_rows_is_where_the_consumption_ends(hass: HomeAssistant) -> None:
+    """Test the demand statistic, empty right after an upgrade, doesn't stop the consumption catching up."""
+    assert await async_imported_until(hass, "meter1") is None
+    await _add_statistics(hass)
+    assert await async_imported_until(hass, "meter1") == datetime(2025, 1, 15, 11, tzinfo=UTC)
+
+
 async def test_statistics_diagnostics(hass: HomeAssistant) -> None:
     """Test diagnostics report the meter's statistic."""
     await _add_statistics(hass)
@@ -849,6 +872,7 @@ async def test_statistics_diagnostics(hass: HomeAssistant) -> None:
         "statistic_id": STATISTIC_ID,
         "last_sum": 1.5,
         "last_end": "2025-01-15T11:00:00+00:00",
+        "demand": {"statistic_id": f"{STATISTIC_ID}_demand", "last_sum": 0.0, "last_end": None},
         "energy_community": {
             key: {"statistic_id": f"{STATISTIC_ID}_{key}", "last_sum": 0.0, "last_end": None}
             for key in ("self_coverage", "grid_leftover")

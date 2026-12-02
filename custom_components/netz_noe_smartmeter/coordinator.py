@@ -4,15 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from functools import partial
 from typing import cast, override
 
 import aiohttp
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.update_coordinator import (
     DataUpdateCoordinator,
@@ -33,14 +33,20 @@ from .api import (
     energy_community_values,
 )
 from .const import CONF_METER_ID, DEFAULT_SCAN_INTERVAL_HOURS, DOMAIN, NetzNoeConfigData
+from .demand import Peak, demand_from_raw, period_peaks
 from .statistics import (
     EnergyCommunityDay,
+    async_import_demand_statistics,
     async_import_energy_community_statistics,
     async_import_raw_statistics,
+    async_imported_until,
     energy_community_day,
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+# Days the portal returns in one Raw request at least, and so the furthest a poll catches up
+RAW_MAX_DAYS = 92
 
 _POLL_FATAL_ERRORS = (NetzNoeLoginError, NetzNoeMaintenanceError, NetzNoeRateLimitError)
 
@@ -108,6 +114,15 @@ class BackfillProgress:
     result_summary: str | None = None
 
 
+def _month_peak(newest: date, demand: Mapping[datetime, float], last: Peak | None) -> Peak | None:
+    """Return the peak of the newest day's month, or the last known one if the poll has none and it is that month's."""
+    if peaks := period_peaks(demand, "month", newest, newest):
+        return peaks[0][1]
+    if last is not None and dt_util.as_local(last.start).date().replace(day=1) == newest.replace(day=1):
+        return last
+    return None
+
+
 @dataclass
 class NetzNoeData:
     """Data class holding fetched smart meter data."""
@@ -135,10 +150,10 @@ class NetzNoeData:
     # Previous year monthly totals (for invoice comparison)
     prev_year: int | None = None
     prev_year_monthly_values: list[float | None] = field(default_factory=list)
+    # Highest 15-min demand of the newest day's month
+    monthly_peak: Peak | None = None
     # Timestamp of the newest data point
     last_data_timestamp: str | None = None
-    # Raw records for statistics import
-    raw_records: list[RawRecord] = field(default_factory=list)
     # Energy community (EEG) split per period, None for meters outside an EEG.
     # The portal publishes the split later than the consumption, so the splits
     # can be from the day before daily_date, and then from the week, month or
@@ -163,6 +178,7 @@ class NetzNoeCoordinator(DataUpdateCoordinator[NetzNoeData]):
     meter_id: str
     _first_refresh: bool
     _energy_community_day: EnergyCommunityDay | None
+    _month_peak: Peak | None
     backfill_progress: BackfillProgress
 
     def __init__(
@@ -187,7 +203,19 @@ class NetzNoeCoordinator(DataUpdateCoordinator[NetzNoeData]):
         self.meter_id = config_data[CONF_METER_ID]
         self._first_refresh = True
         self._energy_community_day = None
+        self._month_peak = None
         self.backfill_progress = BackfillProgress()
+
+    @callback
+    def async_restore_peak(self, peak: Peak) -> None:
+        """Take the peak the sensors showed before a restart, until a poll has the 15-min data.
+
+        The first refresh after setup skips that data, and a failed request
+        leaves it out; the peak stays as long as the newest day is in its month.
+        """
+        if self._month_peak is None and (data := cast(NetzNoeData | None, self.data)) is not None:
+            newest = data.daily_date or dt_util.now().date() - timedelta(days=1)
+            data.monthly_peak = self._month_peak = _month_peak(newest, {}, peak)
 
     @override
     async def _async_update_data(self) -> NetzNoeData:
@@ -236,15 +264,15 @@ class NetzNoeCoordinator(DataUpdateCoordinator[NetzNoeData]):
             self._fetch_prev_year(data, newest, years),
         ]
 
-        if full_refresh:
-            tasks.append(self._fetch_raw(data, today))
-        else:
-            _LOGGER.debug("First refresh — skipping raw data fetch, will schedule full refresh")
-
-        _ = await asyncio.gather(*tasks)
-
         if not full_refresh:
+            _LOGGER.debug("First refresh — skipping raw data fetch, will schedule full refresh")
+            _ = await asyncio.gather(*tasks)
             return data
+
+        raw_records, _ = await asyncio.gather(self._fetch_raw(today, newest), asyncio.gather(*tasks))
+        demand = demand_from_raw(raw_records)
+        data.monthly_peak = self._month_peak = _month_peak(newest, demand, self._month_peak)
+        _LOGGER.debug("Peak demand since %s: %s", newest.replace(day=1), data.monthly_peak)
 
         if data.daily_split is None and data.daily_date is not None and self._in_energy_community(data):
             await self._fetch_previous_day_split(data, data.daily_date - timedelta(days=1))
@@ -252,11 +280,17 @@ class NetzNoeCoordinator(DataUpdateCoordinator[NetzNoeData]):
                 await self._use_split_periods_of(data, data.daily_split.start, newest, years)
 
         # Import raw 15-min data as hourly statistics for Energy Dashboard
-        if data.raw_records:
+        if raw_records:
             try:
-                await async_import_raw_statistics(self.hass, self.meter_id, data.raw_records)
+                await async_import_raw_statistics(self.hass, self.meter_id, raw_records)
             except Exception:
                 _LOGGER.exception("Failed to import statistics")
+
+        if demand:
+            try:
+                await async_import_demand_statistics(self.hass, self.meter_id, demand)
+            except Exception:
+                _LOGGER.exception("Failed to import demand statistics")
 
         if data.daily_split is not None and self._energy_community_day is not None:
             try:
@@ -424,12 +458,35 @@ class NetzNoeCoordinator(DataUpdateCoordinator[NetzNoeData]):
         except NetzNoeApiError as err:
             _LOGGER.debug("No previous year data for %d: %s", prev_year, err)
 
-    async def _fetch_raw(self, data: NetzNoeData, today: date) -> None:
-        """Fetch raw data for the last 5 days (for statistics import)."""
-        raw_start = today - timedelta(days=5)
+    async def _fetch_raw(self, today: date, newest: date) -> list[RawRecord]:
+        """Fetch the 15-min data from where the statistics end, or the newest day's month if earlier, in one request.
+
+        The month's peak needs the whole month. After an outage the statistics
+        catch up at most RAW_MAX_DAYS; the backfill fills in anything older.
+        """
+        raw_start = newest.replace(day=1)
         try:
-            data.raw_records = await self.api.get_raw(self.meter_id, raw_start, today)
+            imported = await async_imported_until(self.hass, self.meter_id)
+        except Exception:
+            _LOGGER.exception("Failed to read where the statistics of %s end", self.config_entry.title)
+            imported = None
+        if imported is not None:
+            oldest = today - timedelta(days=RAW_MAX_DAYS)
+            if (imported_day := dt_util.as_local(imported).date()) < oldest:
+                _LOGGER.warning(
+                    "The statistics of %s end on %s; catching up the last %d days, backfill_statistics adds the rest",
+                    self.config_entry.title,
+                    imported_day,
+                    RAW_MAX_DAYS,
+                )
+            raw_start = min(raw_start, max(imported_day, oldest))
+        try:
+            return await self.api.get_raw(self.meter_id, raw_start, today)
         except _POLL_FATAL_ERRORS:
             raise
         except NetzNoeApiError as err:
             _LOGGER.warning("Failed to fetch raw data: %s", err)
+            return []
+
+
+type NetzNoeConfigEntry = ConfigEntry[NetzNoeCoordinator]

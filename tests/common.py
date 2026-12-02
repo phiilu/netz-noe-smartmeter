@@ -16,7 +16,9 @@ else:
         from pytest_homeassistant_custom_component.components.recorder import common as recorder_common
 
 MockConfigEntry = common.MockConfigEntry
+async_fire_time_changed = common.async_fire_time_changed
 async_wait_recording_done = recorder_common.async_wait_recording_done
 do_adhoc_statistics = recorder_common.do_adhoc_statistics
 get_start_time = recorder_common.get_start_time
+mock_restore_cache_with_extra_data = common.mock_restore_cache_with_extra_data
 statistics_during_period = recorder_common.statistics_during_period

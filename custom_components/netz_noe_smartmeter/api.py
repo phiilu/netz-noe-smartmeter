@@ -35,6 +35,7 @@ class RawRecord(TypedDict, total=False):
     """A single 15-min measurement record from the raw endpoint."""
 
     MeasuredValue: float | None
+    PeakDemand: float | None
     Endtime: str | None
 
 
@@ -113,6 +114,24 @@ def describe_response(data: object) -> ResponseShape:
             return shape
         return f"{shape}, min {min(numbers):.3f}, max {max(numbers):.3f}, sum {sum(numbers):.3f}"
     return type(data).__name__
+
+
+def describe_raw_response(data: object) -> ResponseShape:
+    """Return the structure of a Raw response: each list of records, with every field as a column of values.
+
+    A month of records would make thousands of entries, so the fields are
+    described across the records, like describe_response does for a list.
+    """
+    if not isinstance(data, list):
+        return describe_response(data)
+    items = cast(list[object], data)
+    lists = items if items and all(isinstance(item, list) for item in items) else [items]
+    shapes: list[ResponseShape] = []
+    for item in lists:
+        records = [cast(dict[str, object], record) for record in cast(list[object], item) if isinstance(record, dict)]
+        fields = sorted({key for record in records for key in record})
+        shapes.append({key: describe_response([record.get(key) for record in records]) for key in fields})
+    return shapes
 
 
 def energy_community_values(response: EnergyCommunityValues) -> tuple[list[float | None], list[float | None]]:
@@ -314,12 +333,15 @@ class NetzNoeApi:
         }
         return cast(DayResponse, cast(object, await self._get_total(ENDPOINT_DAY, params, record_shape=record_shape)))
 
-    async def get_raw(self, meter_id: str, start_date: date, end_date: date) -> list[RawRecord]:
-        """Fetch raw 15-min records for a date range.
+    async def get_raw(
+        self, meter_id: str, start_date: date, end_date: date, *, record_shape: bool = True
+    ) -> list[RawRecord]:
+        """Fetch raw 15-min records for a date range, recording the structure for diagnostics unless told otherwise.
 
         Returns list of dicts, each with:
           MeasuredValue: float (kWh)
-          Endtime: str (ISO timestamp)
+          PeakDemand: float (kW, the slot's energy times four)
+          Endtime: str (end of the slot, UTC without offset)
         """
         params = {
             "meterId": meter_id,
@@ -327,6 +349,10 @@ class NetzNoeApi:
             "endDate": end_date.isoformat(),
         }
         data = await self._get(ENDPOINT_RAW, params)
+        if record_shape:
+            shape = describe_raw_response(data)
+            self.response_shapes[ENDPOINT_RAW] = shape
+            _LOGGER.debug("Response structure of %s: %s", ENDPOINT_RAW, shape)
 
         # Response is [[{record}, {record}, ...]]
         if isinstance(data, list):

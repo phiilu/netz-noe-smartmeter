@@ -78,6 +78,12 @@
       "yearly_grid_leftover": {
         "name": "Restnetzbezug Jahr"
       },
+      "monthly_peak_demand": {
+        "name": "Monatliche Leistungsspitze"
+      },
+      "monthly_peak_demand_time": {
+        "name": "Zeitpunkt der Leistungsspitze"
+      },
       "last_updated": {
         "name": "Letztes Update"
       },
@@ -94,7 +100,7 @@
   "services": {
     "backfill_statistics": {
       "name": "Statistiken nachladen",
-      "description": "Importiert historische 15-Minuten-Smart-Meter-Daten in die Verbrauchsstatistik des Zählers, mit Energiegemeinschaft stattdessen in Eigendeckung und Restnetzbezug. Nur diese werden davor gelöscht, alle anderen Statistiken bleiben unverändert. Der Fortschritt wird im Sensor Datenimport-Status angezeigt.",
+      "description": "Importiert historische 15-Minuten-Smart-Meter-Daten in eine Statistik des Zählers: Verbrauch, Leistung oder die beiden Energiegemeinschafts-Statistiken. Nur die gewählte Statistik wird vorher gelöscht, alle anderen bleiben unverändert. Der Fortschritt wird im Sensor „Datenimport-Status“ angezeigt.",
       "fields": {
         "config_entry_id": {
           "name": "Zähler-Konfiguration",
@@ -104,10 +110,51 @@
           "name": "Startjahr",
           "description": "Jahr, ab dem nachgeladen werden soll, zum Beispiel 2023. Wenn leer, wird das früheste verfügbare Jahr automatisch erkannt."
         },
+        "statistic": {
+          "name": "Statistik",
+          "description": "Die Statistik, die neu aufgebaut wird. „Energiegemeinschaft“ braucht eine Anfrage pro Tag der Mitgliedschaft und kann daher länger dauern."
+        },
         "energy_community": {
           "name": "Energiegemeinschaft",
-          "description": "Statt des Verbrauchs Eigendeckung und Restnetzbezug nachladen. Das braucht eine Anfrage pro Tag in der Energiegemeinschaft und kann daher länger dauern."
+          "description": "Wie „Statistik: Energiegemeinschaft“. Bleibt für bestehende Automatisierungen erhalten."
         }
+      }
+    },
+    "get_peak_demand": {
+      "name": "Leistungsspitzen abrufen",
+      "description": "Liefert die Leistungsspitze (höchste Viertelstundenleistung) jedes Monats oder Tages in einem Zeitraum, mit dem Beginn der jeweiligen Viertelstunde. Liest dafür die 15-Minuten-Werte aus dem Portal, ein Jahr dauert daher etwa eine Minute.",
+      "fields": {
+        "config_entry_id": {
+          "name": "Zähler-Konfiguration",
+          "description": "Wähle, welcher konfigurierte Zähler ausgelesen wird. Erforderlich, wenn mehrere Zähler konfiguriert sind."
+        },
+        "start": {
+          "name": "Beginn",
+          "description": "Erster Tag des Zeitraums, spätestens gestern."
+        },
+        "end": {
+          "name": "Ende",
+          "description": "Letzter Tag des Zeitraums. Der Zeitraum umfasst höchstens 366 Tage. Wenn leer, wird gestern verwendet."
+        },
+        "period": {
+          "name": "Einteilung",
+          "description": "Liefert die Leistungsspitze pro Monat oder pro Tag. Monate zählen immer ganz, auch wenn Beginn oder Ende mitten im Monat liegen."
+        }
+      }
+    }
+  },
+  "selector": {
+    "backfill_statistic": {
+      "options": {
+        "consumption": "Verbrauch",
+        "demand": "Leistung",
+        "energy_community": "Energiegemeinschaft"
+      }
+    },
+    "peak_demand_period": {
+      "options": {
+        "month": "Monat",
+        "day": "Tag"
       }
     }
   }

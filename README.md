@@ -19,6 +19,7 @@ Reads your electricity consumption from the Netz NÖ smart meter portal and make
 
 - Daily, weekly, monthly, and yearly consumption sensors (kWh)
 - Yearly sensor includes monthly breakdown and previous year comparison
+- Monthly peak demand, the highest 15-minute demand the demand charge is billed on, as sensors, as an hourly demand statistic, and for any day or month through an action
 - Energy community (EEG) share of the consumption for meters in an energy community, as sensors and as hourly statistics for the Energy Dashboard
 - Backfill status diagnostic sensor with live progress details
 - Manual refresh button to trigger an on-demand update
@@ -63,6 +64,8 @@ Reads your electricity consumption from the Netz NÖ smart meter portal and make
 | Weekly consumption | The week (Mon–Sun) containing the newest published day |
 | Monthly consumption | The month containing the newest published day |
 | Yearly consumption | The year containing the newest published day (with monthly breakdown as attributes) |
+| Monthly peak demand | Highest 15-minute demand (kW) of the month containing the newest published day |
+| Monthly peak demand time | Start of the 15-minute slot with that peak |
 | Last updated | Timestamp of the newest data point |
 | Backfill status | Backfill progress/result (diagnostic) |
 
@@ -92,7 +95,61 @@ For a meter in an energy community, the integration also imports the split as tw
 
 Under **Settings > Dashboards > Energy**, add both as grid consumption instead of the meter's statistic, not in addition to it, because together they are the meter's consumption. The dashboard then stacks them per hour, like the portal does.
 
-The import starts with the newest day that has a split and catches up to five days it missed, for example while Home Assistant was off. To import the history, run the backfill action below with `energy_community: true`.
+The import starts with the newest day that has a split and catches up to five days it missed, for example while Home Assistant was off. To import the history, run the backfill action below with `statistic: energy_community`.
+
+## Peak demand
+
+From 2027 Austrian grid operators bill part of the grid fee on the highest 15-minute demand of each month ([SNE-G-V, BGBl. II Nr. 299/2026](https://www.ris.bka.gv.at/Dokumente/BgblAuth/BGBLA_2026_II_299/BGBLA_2026_II_299.pdf)). Netz NÖ has not announced when it switches. The integration takes that demand from the portal's 15-minute data, which reports it per slot.
+
+- **This month:** the Monthly peak demand and Monthly peak demand time sensors. Like the consumption sensors they follow the newest published day, so on the 1st they still show the completed month. While the portal fails to deliver the 15-minute data they keep their last value, as long as the newest published day is in its month.
+- **Any day, month or year:** the statistic `<entry title> Leistung` (`netz_noe_smartmeter:<meter id lowercased>_demand`) has the mean, lowest and highest 15-minute demand of every hour, and Home Assistant works out the maximum of any day, month or year from it. It is imported with every update, from the start of the month on, and catches up after an outage of up to 92 days; run the backfill action below with `statistic: demand` to import the history.
+- **The exact slot of a past peak:** the `netz_noe_smartmeter.get_peak_demand` action.
+
+A bar chart of the monthly peaks, as a statistics graph card:
+
+```yaml
+type: statistics-graph
+title: Monthly peak demand
+chart_type: bar
+period: month
+days_to_show: 365
+stat_types:
+  - max
+entities:
+  - netz_noe_smartmeter:<meter id lowercased>_demand
+```
+
+The peak of each month of a year, for example for the transition rule that bills existing connections on the mean of the two highest monthly peaks of 2026:
+
+```yaml
+action: netz_noe_smartmeter.get_peak_demand
+data:
+  start: "2026-01-01"
+  end: "2026-12-31"
+  period: month  # or day
+response_variable: result
+```
+
+`result.peaks` lists each month with a peak: `period` (its first day), `demand` (kW) and `time` (start of the 15-minute slot, local time). Months are always whole, also when `start` or `end` falls within one. `{{ (result.peaks | map(attribute='demand') | sort(reverse=true))[:2] | average }}` is the mean of the two highest. A call covers at most 366 days and reads the 15-minute data from the portal, which takes about a minute for a year.
+
+Automations that only need the values, not the slots, can read the statistic instead, without asking the portal:
+
+```yaml
+action: recorder.get_statistics
+data:
+  statistic_ids:
+    - netz_noe_smartmeter:<meter id lowercased>_demand
+  start_time: "2026-01-01 00:00:00"
+  end_time: "2027-01-01 00:00:00"
+  period: month
+  types:
+    - max
+response_variable: result
+```
+
+The values are what the meter measured, not what you are billed for: the regulation bills at least 2 kW, and prices the demand up to and above 10 kW differently.
+
+**Energy communities:** the peak is the total consumption, including the community share. That is an assumption; the regulation only lowers the demand charge for local energy communities (Nahebereich), and it is not clear yet how Netz NÖ bills it. If you are in an energy community and your bill or the portal shows a different peak, please say so in [#45](https://github.com/phiilu/netz-noe-smartmeter/issues/45).
 
 ## Button
 
@@ -113,15 +170,15 @@ If you would rather have the new statistic ID for that meter too: remove its ent
 To import historical data, call the `netz_noe_smartmeter.backfill_statistics` service from **Developer Tools > Services**:
 
 ```yaml
-service: netz_noe_smartmeter.backfill_statistics
+action: netz_noe_smartmeter.backfill_statistics
 data:
   start_year: 2023  # optional, auto-detects if omitted
-  energy_community: true  # optional, backfills the energy community statistics instead
+  statistic: consumption  # optional: consumption (default), demand or energy_community
 ```
 
-This fetches all available raw data in 30-day chunks. It may take a while depending on how many years of data are available.
+Each run rebuilds one statistic and leaves the others as they are. Consumption and demand fetch all available raw data in 30-day chunks, which may take a while depending on how many years of data are available.
 
-With `energy_community: true` it backfills the two energy community statistics instead and leaves the consumption statistic as it is. `start_year` then only limits how far back it looks. The portal only has the 15-minute split per day, so this takes one request per day in the energy community, about 20 minutes per year.
+With `statistic: energy_community` it backfills the two energy community statistics. `start_year` then only limits how far back it looks. The portal only has the 15-minute split per day, so this takes one request per day in the energy community, about 20 minutes per year. The older `energy_community: true` does the same.
 
 ## Disclaimer
 

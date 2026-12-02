@@ -78,6 +78,12 @@
       "yearly_grid_leftover": {
         "name": "Yearly remaining grid consumption"
       },
+      "monthly_peak_demand": {
+        "name": "Monthly peak demand"
+      },
+      "monthly_peak_demand_time": {
+        "name": "Monthly peak demand time"
+      },
       "last_updated": {
         "name": "Last updated"
       },
@@ -94,7 +100,7 @@
   "services": {
     "backfill_statistics": {
       "name": "Backfill statistics",
-      "description": "Import historical 15-minute smart meter data into the meter's consumption statistic, or with Energy community into its two energy community statistics. Only those are cleared before the import, all other statistics stay as they are. Progress is shown by the Backfill status sensor.",
+      "description": "Import historical 15-minute smart meter data into one of the meter's statistics: the consumption, the demand, or the two energy community statistics. Only that statistic is cleared before the import, all others stay as they are. Progress is shown by the Backfill status sensor.",
       "fields": {
         "config_entry_id": {
           "name": "Meter configuration",
@@ -104,10 +110,51 @@
           "name": "Start year",
           "description": "Year to start backfill from, for example 2023. If omitted, the earliest available year is auto-detected."
         },
+        "statistic": {
+          "name": "Statistic",
+          "description": "Which statistic to rebuild. Energy community needs one request per day in the energy community, so it can take a while."
+        },
         "energy_community": {
           "name": "Energy community",
-          "description": "Backfill the energy community share and the remaining grid consumption instead of the consumption. This needs one request per day in the energy community, so it can take a while."
+          "description": "Same as Statistic: Energy community. Kept for existing automations."
         }
+      }
+    },
+    "get_peak_demand": {
+      "name": "Get peak demand",
+      "description": "Return the highest 15-minute demand of each month or day in a date range, with the start of its 15-minute slot. Reads the 15-minute data from the portal, so a year takes about a minute.",
+      "fields": {
+        "config_entry_id": {
+          "name": "Meter configuration",
+          "description": "Select which configured meter to read. Required if multiple meters are configured."
+        },
+        "start": {
+          "name": "Start",
+          "description": "First day of the range, before today."
+        },
+        "end": {
+          "name": "End",
+          "description": "Last day of the range, which covers at most 366 days. Defaults to yesterday."
+        },
+        "period": {
+          "name": "Period",
+          "description": "Return the peak of each month or of each day. Months are always whole, also when the range starts or ends within one."
+        }
+      }
+    }
+  },
+  "selector": {
+    "backfill_statistic": {
+      "options": {
+        "consumption": "Consumption",
+        "demand": "Demand",
+        "energy_community": "Energy community"
+      }
+    },
+    "peak_demand_period": {
+      "options": {
+        "month": "Month",
+        "day": "Day"
       }
     }
   }
