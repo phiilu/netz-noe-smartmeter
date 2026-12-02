@@ -8,10 +8,12 @@ The screenshots come from a made-up meter (`demo/`, see [Screenshots](#screensho
 
 ## Energy dashboard
 
+<p align="center">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="images/energy-dark.png">
   <img alt="Energy dashboard with a month of daily consumption" src="images/energy-light.png">
 </picture>
+</p>
 
 Under **Settings > Dashboards > Energy**, add the meter's statistic (`<entry title>`, `netz_noe_smartmeter:<meter id lowercased>`) under **Grid consumption**. Run the backfill action once to fill the history.
 
@@ -19,10 +21,12 @@ Today stays empty until tomorrow, when the portal publishes it: pick yesterday, 
 
 ## Peak demand dashboard
 
+<p align="center">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="images/dashboard-dark.png">
   <img alt="Peak demand dashboard" src="images/dashboard-light.png">
 </picture>
+</p>
 
 A dashboard view with this month's peak, the daily peaks of the last 31 days, the hourly demand of the last week, and the monthly peaks and consumption of the last year. Run the backfill action with `statistic: demand` once to fill the history.
 
@@ -117,10 +121,12 @@ actions:
 
 A script that asks the portal for each month's peak and its exact slot, and posts them as a notification. It takes about a minute.
 
+<p align="center">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="images/peak-table-dark.png">
   <img alt="Notification with a table of monthly peaks" src="images/peak-table-light.png">
 </picture>
+</p>
 
 ```yaml
 alias: Monthly peaks of the last year

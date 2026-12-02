@@ -11,10 +11,12 @@
 
 > **Disclaimer:** This project is not affiliated with, endorsed by, or connected to EVN AG, Netz Niederösterreich GmbH, or any of their subsidiaries. All product names, trademarks, and registered trademarks are property of their respective owners. Use at your own risk.
 
+<p align="center">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/dashboard-dark.png">
   <img alt="Peak demand dashboard" src="docs/images/dashboard-light.png">
 </picture>
+</p>
 
 ## What it does
 
