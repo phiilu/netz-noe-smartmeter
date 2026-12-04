@@ -84,7 +84,6 @@ From 2027 part of the grid fee is billed on each month's highest 15-minute deman
 - **Any day, month or year:** the statistic `<entry title> Leistung` (`netz_noe_smartmeter:<meter id lowercased>_demand`). Backfill it with `statistic: demand`.
 - **The exact slot:** the `get_peak_demand` action.
 
-> [!NOTE]
 > Times are the start of the 15-minute slot. The portal and its CSV export label a slot by its end, so they show the same peak 15 minutes later.
 
 Monthly peaks as a chart:
