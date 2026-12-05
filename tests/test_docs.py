@@ -119,7 +119,8 @@ async def _check_peak_table_script(
 
     (notification,) = await _notifications(hass, hass_ws_client)
     rows = [line for line in notification["message"].splitlines() if re.match(r"\| \d{4}-\d{2} ", line)]
-    assert len(rows) == 12  # January to December 2026, the calendar year
+    # The portal has 2025 too; the table stops at the calendar year, like the bill
+    assert [row[2:9] for row in rows] == [f"2026-{month:02}" for month in range(1, 13)]
     assert "| 2026-11 | 2.912 kW | 28.11. 13:00 |" in rows
 
 
