@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.5.0](https://github.com/phiilu/netz-noe-smartmeter/compare/v0.4.0...v0.5.0) (2026-12-05)
+
+
+### Features
+
+* peak demand statistic, monthly peak sensors and get_peak_demand action ([#63](https://github.com/phiilu/netz-noe-smartmeter/issues/63)) ([c8ec25a](https://github.com/phiilu/netz-noe-smartmeter/commit/c8ec25af1d023a546c60f032aa6662a4de7c2651))
+
+
+### Bug Fixes
+
+* keep the meter id out of connection error messages ([#62](https://github.com/phiilu/netz-noe-smartmeter/issues/62)) ([2cc0a09](https://github.com/phiilu/netz-noe-smartmeter/commit/2cc0a0924582eb9f0130c1750e464fb584b3e6b7))
+
+
+### Documentation
+
+* peak times are the slot start, the portal shows the end ([#70](https://github.com/phiilu/netz-noe-smartmeter/issues/70)) ([1435858](https://github.com/phiilu/netz-noe-smartmeter/commit/14358587cee28c1d7b9f45a4161103eb50b69ff8))
+* recipes with screenshots, every example run as a test ([#67](https://github.com/phiilu/netz-noe-smartmeter/issues/67)) ([988b3e1](https://github.com/phiilu/netz-noe-smartmeter/commit/988b3e16208bc9a1dd18eb3a1fb48f5422cde0a6))
+* shorter README and recipes, install from the Marketplace ([#68](https://github.com/phiilu/netz-noe-smartmeter/issues/68)) ([5b3575a](https://github.com/phiilu/netz-noe-smartmeter/commit/5b3575a2eeba322e6216c6e44f795786496182e2))
+* the peak table reads two years from the demand statistic ([#71](https://github.com/phiilu/netz-noe-smartmeter/issues/71)) ([14e7eaa](https://github.com/phiilu/netz-noe-smartmeter/commit/14e7eaa72bcd524128864cdac4237d773b31781c))
+
 ## [0.4.0](https://github.com/phiilu/netz-noe-smartmeter/compare/v0.3.1...v0.4.0) (2026-11-23)
 
 
