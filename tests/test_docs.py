@@ -73,7 +73,7 @@ async def test_example(text: str, sim: Simulation, portal: FakePortal, hass_ws_c
     elif "triggers" in example:
         await _check_new_peak_automation(sim, portal, example, hass_ws_client)
     elif "sequence" in example:
-        await _check_peak_table_script(sim.hass, example, hass_ws_client)
+        await _check_peak_table_script(sim, portal, example, hass_ws_client)
     elif example.get("type") == "statistics-graph" or "sections" in example:
         await _check_dashboard(sim, example)
     else:
@@ -111,17 +111,26 @@ async def _check_new_peak_automation(
 
 
 async def _check_peak_table_script(
-    hass: HomeAssistant, example: dict[str, object], hass_ws_client: WebSocketGenerator
+    sim: Simulation, portal: FakePortal, example: dict[str, object], hass_ws_client: WebSocketGenerator
 ) -> None:
-    """Run the script and check its table has a row per month with the peak and its slot."""
-    assert await async_setup_component(hass, "script", {"script": {"recipe": example}})
-    _ = await hass.services.async_call("script", "recipe", blocking=True)
+    """Backfill the demand statistic, run the script and check its table has every month of two years.
 
-    (notification,) = await _notifications(hass, hass_ws_client)
+    The table reads the statistic, so running it must not ask the portal.
+    """
+    portal.set_demand("2024-11-30 23:45", 9.9)  # before the table starts
+    portal.set_demand("2024-12-31 23:45", 3.3)  # the last slot of its month stays in it
+    _ = await sim.call("backfill_statistics", {"statistic": "demand", "start_year": 2024})
+    assert await async_setup_component(sim.hass, "script", {"script": {"recipe": example}})
+    requests = len(portal.requests)
+    _ = await sim.hass.services.async_call("script", "recipe", blocking=True)
+    assert len(portal.requests) == requests
+
+    (notification,) = await _notifications(sim.hass, hass_ws_client)
     rows = [line for line in notification["message"].splitlines() if re.match(r"\| \d{4}-\d{2} ", line)]
-    # The portal has 2025 too; the table stops at the calendar year, like the bill
-    assert [row[2:9] for row in rows] == [f"2026-{month:02}" for month in range(1, 13)]
-    assert "| 2026-11 | 2.912 kW | 28.11. 13:00 |" in rows
+    months = [f"{year}-{month:02}" for year in (2024, 2025, 2026) for month in range(1, 13)]
+    assert [row[2:9] for row in rows] == months[11:]  # December 2024 to December 2026
+    assert "| 2024-12 | 3.3 kW |" in rows
+    assert "| 2026-11 | 2.912 kW |" in rows
 
 
 async def _check_dashboard(sim: Simulation, example: dict[str, object]) -> None:

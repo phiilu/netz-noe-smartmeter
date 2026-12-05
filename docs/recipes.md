@@ -111,9 +111,9 @@ actions:
         {{ as_timestamp(states('sensor.smart_meter_monthly_peak_demand_time')) | timestamp_custom('%d.%m. %H:%M') }}
 ```
 
-## Table of this year's monthly peaks
+## Table of the monthly peaks
 
-Asks the portal for each month's peak and its slot, for the calendar year like the bill. On 1 January it shows the year that just ended. Takes about a minute.
+Each month's peak of the last two years, to check against a bill: monthly or yearly, whenever it arrives. Reads the demand statistic, so it doesn't ask the portal and needs the [backfill](../README.md#backfill) with `statistic: demand` once. Run it as an admin user.
 
 <p align="center">
 <picture>
@@ -123,23 +123,32 @@ Asks the portal for each month's peak and its slot, for the calendar year like t
 </p>
 
 ```yaml
-alias: Monthly peaks of this year
+alias: Monthly peaks
 sequence:
-  - action: netz_noe_smartmeter.get_peak_demand
+  - action: recorder.get_statistics
     data:
-      start: "{{ (today_at() - timedelta(days=1)).replace(month=1, day=1).date() }}"
+      statistic_ids:
+        - netz_noe_smartmeter:<meter id lowercased>_demand
+      start_time: "{{ today_at().replace(year=now().year - 2, day=1) }}"
       period: month
+      types:
+        - max
     response_variable: result
   - action: persistent_notification.create
     data:
+      notification_id: monthly_peaks
       title: Monthly peak demand
       message: |
-        | Month | Peak | When |
-        |:--|--:|:--|
-        {% for peak in result.peaks -%}
-        | {{ peak.period[:7] }} | {{ peak.demand }} kW | {{ as_timestamp(peak.time) | timestamp_custom('%d.%m. %H:%M') }} |
+        | Month | Peak |
+        |:--|--:|
+        {% for month in result.statistics.values() | first | default([]) -%}
+        | {{ as_local(as_datetime(month.start)).strftime('%Y-%m') }} | {{ month.max | round(3) }} kW |
+        {% else -%}
+        | No data | Run the backfill with `statistic: demand` |
         {% endfor %}
 ```
+
+The last row is this month so far. A month without data has no row. The values are measured, not billed; for the exact 15-minute slot, use `get_peak_demand`.
 
 ## Adding a recipe
 
