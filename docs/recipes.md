@@ -111,9 +111,9 @@ actions:
         {{ as_timestamp(states('sensor.smart_meter_monthly_peak_demand_time')) | timestamp_custom('%d.%m. %H:%M') }}
 ```
 
-## Table of the last year's monthly peaks
+## Table of this year's monthly peaks
 
-Asks the portal for each month's peak and its slot. Takes about a minute.
+Asks the portal for each month's peak and its slot, for the calendar year like the bill. On 1 January it shows the year that just ended. Takes about a minute.
 
 <p align="center">
 <picture>
@@ -123,11 +123,11 @@ Asks the portal for each month's peak and its slot. Takes about a minute.
 </p>
 
 ```yaml
-alias: Monthly peaks of the last year
+alias: Monthly peaks of this year
 sequence:
   - action: netz_noe_smartmeter.get_peak_demand
     data:
-      start: "{{ (now() - timedelta(days=365)).date() }}"
+      start: "{{ (today_at() - timedelta(days=1)).replace(month=1, day=1).date() }}"
       period: month
     response_variable: result
   - action: persistent_notification.create

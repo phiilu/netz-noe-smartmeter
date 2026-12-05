@@ -285,7 +285,7 @@ async def main() -> None:
             url_path=DASHBOARD,
             config={"title": "Peak demand", "views": [recipe("Peak demand dashboard", prefix, consumption)]},
         )
-        await demo.run_script("monthly_peaks", recipe("Table of the last year's monthly peaks", prefix, consumption))
+        await demo.run_script("monthly_peaks", recipe("Table of this year's monthly peaks", prefix, consumption))
         await demo.ws("energy/save_prefs", energy_sources=[{"type": "grid", "stat_energy_from": consumption}])
         devices = await demo.ws("config/device_registry/list")
         device_id = next(d["id"] for d in devices if entry_id in d["config_entries"])
