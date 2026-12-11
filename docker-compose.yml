@@ -1,6 +1,6 @@
 services:
   homeassistant:
-    image: ghcr.io/home-assistant/home-assistant:2026.12.0
+    image: ghcr.io/home-assistant/home-assistant:2026.12.2
     container_name: ha-dev
     ports:
       - "8124:8123"
@@ -14,7 +14,7 @@ services:
   # The integration on made-up data (demo/), for screenshots: demo/screenshots.py starts it on a fresh
   # ha-demo-config/. No request goes to the Netz NÖ portal.
   demo:
-    image: ghcr.io/home-assistant/home-assistant:2026.12.0
+    image: ghcr.io/home-assistant/home-assistant:2026.12.2
     container_name: ha-demo
     profiles: [demo]
     entrypoint: ["python3", "/demo/launch.py"]
