@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from functools import partial
@@ -169,6 +169,17 @@ class NetzNoeData:
         return any((self.daily_split, self.weekly_split, self.monthly_split, self.yearly_split))
 
 
+async def _wait_for_all(*fetches: Awaitable[None]) -> None:
+    """Run the fetches in parallel and raise their error once none of them is running any more.
+
+    Rejected credentials win over other errors, because they must not be retried.
+    """
+    results = await asyncio.gather(*fetches, return_exceptions=True)
+    errors = [result for result in results if result is not None]
+    if errors:
+        raise next((err for err in errors if isinstance(err, NetzNoeAuthError)), errors[0])
+
+
 class NetzNoeCoordinator(DataUpdateCoordinator[NetzNoeData]):
     """Coordinator to fetch data from Netz NÖ Smart Meter portal."""
 
@@ -243,8 +254,10 @@ class NetzNoeCoordinator(DataUpdateCoordinator[NetzNoeData]):
         newest day that has a split, which can be the day before.
 
         Each helper writes to its own fields on the shared NetzNoeData object.
-        _POLL_FATAL_ERRORS propagate immediately.
-        NetzNoeApiError is caught per-endpoint so partial data is preserved.
+        _POLL_FATAL_ERRORS propagate once the other requests are done.
+        NetzNoeApiError is caught per-endpoint so partial data is preserved,
+        but a full refresh without day, week and year data fails. It is retried
+        once after 30 minutes, then the next poll is the regular one.
 
         On the first refresh (during setup), raw data + statistics import are
         skipped to keep setup fast. A full refresh is scheduled right after.
@@ -266,10 +279,11 @@ class NetzNoeCoordinator(DataUpdateCoordinator[NetzNoeData]):
 
         if not full_refresh:
             _LOGGER.debug("First refresh — skipping raw data fetch, will schedule full refresh")
-            _ = await asyncio.gather(*tasks)
+            await _wait_for_all(*tasks)
             return data
 
-        raw_records, _ = await asyncio.gather(self._fetch_raw(today, newest), asyncio.gather(*tasks))
+        raw_records: list[RawRecord] = []
+        await _wait_for_all(self._fetch_raw(today, newest, raw_records), *tasks)
         demand = demand_from_raw(raw_records)
         data.monthly_peak = self._month_peak = _month_peak(newest, demand, self._month_peak)
         _LOGGER.debug("Peak demand since %s: %s", newest.replace(day=1), data.monthly_peak)
@@ -302,6 +316,8 @@ class NetzNoeCoordinator(DataUpdateCoordinator[NetzNoeData]):
             except Exception:
                 _LOGGER.exception("Failed to import energy community statistics")
 
+        if data.daily_date is None and data.week_start is None and not years:
+            raise UpdateFailed("No consumption data", retry_after=1800 if self.last_update_success else None)
         return data
 
     def _in_energy_community(self, data: NetzNoeData) -> bool:
@@ -458,11 +474,12 @@ class NetzNoeCoordinator(DataUpdateCoordinator[NetzNoeData]):
         except NetzNoeApiError as err:
             _LOGGER.debug("No previous year data for %d: %s", prev_year, err)
 
-    async def _fetch_raw(self, today: date, newest: date) -> list[RawRecord]:
-        """Fetch the 15-min data from where the statistics end, or the newest day's month if earlier, in one request.
+    async def _fetch_raw(self, today: date, newest: date, records: list[RawRecord]) -> None:
+        """Add the 15-min data to records, from where the statistics end or the newest day's month if earlier.
 
-        The month's peak needs the whole month. After an outage the statistics
-        catch up at most RAW_MAX_DAYS; the backfill fills in anything older.
+        It is one request. The month's peak needs the whole month. After an
+        outage the statistics catch up at most RAW_MAX_DAYS; the backfill fills
+        in anything older.
         """
         raw_start = newest.replace(day=1)
         try:
@@ -481,12 +498,11 @@ class NetzNoeCoordinator(DataUpdateCoordinator[NetzNoeData]):
                 )
             raw_start = min(raw_start, max(imported_day, oldest))
         try:
-            return await self.api.get_raw(self.meter_id, raw_start, today)
+            records.extend(await self.api.get_raw(self.meter_id, raw_start, today))
         except _POLL_FATAL_ERRORS:
             raise
         except NetzNoeApiError as err:
             _LOGGER.warning("Failed to fetch raw data: %s", err)
-            return []
 
 
 type NetzNoeConfigEntry = ConfigEntry[NetzNoeCoordinator]

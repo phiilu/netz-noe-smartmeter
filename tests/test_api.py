@@ -90,9 +90,10 @@ class TestAuthenticate:
         with pytest.raises(NetzNoeMaintenanceError, match="under maintenance"):
             await api.authenticate()
 
-    async def test_connection_error(self, mock_session: MagicMock, api: NetzNoeApi) -> None:
-        """Test connection error raises NetzNoeLoginError."""
-        mock_session.post = MagicMock(side_effect=aiohttp.ClientError("timeout"))
+    @pytest.mark.parametrize("error", [aiohttp.ClientError("timeout"), TimeoutError()])
+    async def test_connection_error(self, mock_session: MagicMock, api: NetzNoeApi, error: Exception) -> None:
+        """Test a connection error and a portal that never answers raise NetzNoeLoginError."""
+        mock_session.post = MagicMock(side_effect=error)
 
         with pytest.raises(NetzNoeLoginError, match="Connection error during login"):
             await api.authenticate()
@@ -109,9 +110,10 @@ class TestLogout:
 
         mock_session.get.assert_called_once()
 
-    async def test_logout_handles_error(self, mock_session: MagicMock, api: NetzNoeApi) -> None:
+    @pytest.mark.parametrize("error", [aiohttp.ClientError(), TimeoutError()])
+    async def test_logout_handles_error(self, mock_session: MagicMock, api: NetzNoeApi, error: Exception) -> None:
         """Test logout doesn't raise on connection error."""
-        mock_session.get = MagicMock(side_effect=aiohttp.ClientError())
+        mock_session.get = MagicMock(side_effect=error)
 
         await api.logout()  # Should not raise
 
@@ -443,6 +445,7 @@ class TestGetErrorPaths:
                 "ConnectionTimeoutError",
                 id="connection_timeout",
             ),
+            pytest.param(TimeoutError(), "TimeoutError", id="no_answer_within_the_total_timeout"),
             pytest.param(
                 aiohttp.ClientConnectorError(
                     MagicMock(host="smartmeter.netz-noe.at", port=443, ssl=True), OSError(111, "Connection refused")
@@ -453,7 +456,7 @@ class TestGetErrorPaths:
         ],
     )
     async def test_connection_error_leaves_out_the_url(
-        self, mock_session: MagicMock, api: NetzNoeApi, error: aiohttp.ClientError, message: str
+        self, mock_session: MagicMock, api: NetzNoeApi, error: Exception, message: str
     ) -> None:
         """Test a connection error says what went wrong without the URL, whose query has the meter id."""
         mock_session.get = MagicMock(side_effect=error)

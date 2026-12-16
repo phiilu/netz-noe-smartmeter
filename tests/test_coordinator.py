@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Generator
 from datetime import date, timedelta
 from typing import cast
@@ -719,6 +720,55 @@ async def test_update_data_maintenance_during_year_fetch_propagates(
         await coord._async_update_data()
 
 
+async def test_failed_poll_waits_for_its_other_requests(hass: HomeAssistant) -> None:
+    """Test nothing of a failed poll keeps running, like the 15-min data's request and database queries."""
+    finished: list[str] = []
+
+    async def slow_raw(*_: object, **__: object) -> list[object]:
+        await asyncio.sleep(0.01)
+        finished.append("raw")
+        return []
+
+    api = _mock_api(
+        get_year=AsyncMock(side_effect=NetzNoeMaintenanceError("Portal is under maintenance")),
+        get_raw=AsyncMock(side_effect=slow_raw),
+    )
+    coord = _make_coordinator(hass, api)
+
+    with pytest.raises(UpdateFailed, match="under maintenance"):
+        await coord._async_update_data()
+
+    assert finished == ["raw"]
+
+
+async def test_rejected_credentials_win_over_other_errors(hass: HomeAssistant) -> None:
+    """Test a rejected login starts reauth, whatever else failed: it must not be retried."""
+    api = _mock_api(
+        get_raw=AsyncMock(side_effect=NetzNoeRateLimitError("429 Too Many Requests")),
+        get_week=AsyncMock(side_effect=NetzNoeAuthError("Invalid username or password")),
+    )
+    coord = _make_coordinator(hass, api)
+
+    with pytest.raises(ConfigEntryAuthFailed):
+        await coord._async_update_data()
+
+
+async def test_raw_data_is_imported_when_everything_else_fails(hass: HomeAssistant) -> None:
+    """Test a poll that only got the 15-min data imports it before it fails."""
+    api = _mock_api()
+    for endpoint in ("get_day", "get_week", "get_year"):
+        setattr(api, endpoint, AsyncMock(side_effect=NetzNoeApiError("server error")))
+    coord = _make_coordinator(hass, api)
+
+    with (
+        patch(f"{COORDINATOR}.async_import_raw_statistics", new_callable=AsyncMock) as mock_import,
+        pytest.raises(UpdateFailed, match="No consumption data"),
+    ):
+        await coord._async_update_data()
+
+    mock_import.assert_awaited_once()
+
+
 async def test_update_data_rate_limit_raises_update_failed(
     hass: HomeAssistant,
 ) -> None:
@@ -740,7 +790,7 @@ async def test_update_data_rate_limit_raises_update_failed(
 async def test_update_data_api_error_all_endpoints_fail(
     hass: HomeAssistant,
 ) -> None:
-    """Test all endpoints failing with NetzNoeApiError still returns empty data."""
+    """Test a poll without a single answer fails and is retried after 30 minutes."""
     api = _mock_api()
     api.get_day = AsyncMock(side_effect=NetzNoeApiError("server error"))
     api.get_week = AsyncMock(side_effect=NetzNoeApiError("server error"))
@@ -748,17 +798,10 @@ async def test_update_data_api_error_all_endpoints_fail(
     api.get_raw = AsyncMock(side_effect=NetzNoeApiError("server error"))
     coord = _make_coordinator(hass, api)
 
-    # Partial failures are caught per-endpoint, so this should NOT raise
-    with patch(
-        "custom_components.netz_noe_smartmeter.coordinator.async_import_raw_statistics",
-        new_callable=AsyncMock,
-    ):
-        data = await coord._async_update_data()
+    with pytest.raises(UpdateFailed, match="No consumption data") as exc_info:
+        await coord._async_update_data()
 
-    # Data should be empty defaults since all endpoints failed
-    assert data.daily_total is None
-    assert data.weekly_total is None
-    assert data.yearly_total is None
+    assert exc_info.value.retry_after == 1800
 
 
 async def test_update_data_login_error_raises_update_failed(
@@ -768,8 +811,10 @@ async def test_update_data_login_error_raises_update_failed(
     api = _mock_api(get_day=AsyncMock(side_effect=NetzNoeLoginError("Connection error during login: connection reset")))
     coord = _make_coordinator(hass, api)
 
-    with pytest.raises(UpdateFailed, match="connection reset"):
+    with pytest.raises(UpdateFailed, match="connection reset") as exc_info:
         await coord._async_update_data()
+
+    assert exc_info.value.retry_after is None
 
 
 # -- First refresh: skip raw data fetch --

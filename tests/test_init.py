@@ -242,8 +242,8 @@ async def test_setup_entry_api_partial_failure(
 ) -> None:
     """Test that setup succeeds even when individual API calls fail.
 
-    The coordinator catches NetzNoeApiError per-endpoint and logs warnings
-    rather than raising UpdateFailed, so the entry still loads with empty data.
+    The first refresh only logs warnings, so the entry loads; the full refresh
+    right after it fails and is retried.
     """
     _patch_api.get_day = AsyncMock(side_effect=NetzNoeApiError("timeout"))
     _patch_api.get_week = AsyncMock(side_effect=NetzNoeApiError("timeout"))
