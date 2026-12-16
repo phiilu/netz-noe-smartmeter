@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from functools import partial
@@ -47,6 +47,9 @@ _LOGGER = logging.getLogger(__name__)
 
 # Days the portal returns in one Raw request at least, and so the furthest a poll catches up
 RAW_MAX_DAYS = 92
+
+# Wait before the next poll when the portal could not be reached or is under maintenance
+UNREACHABLE_RETRY_SECONDS = 1800
 
 _POLL_FATAL_ERRORS = (NetzNoeLoginError, NetzNoeMaintenanceError, NetzNoeRateLimitError)
 
@@ -169,6 +172,19 @@ class NetzNoeData:
         return any((self.daily_split, self.weekly_split, self.monthly_split, self.yearly_split))
 
 
+async def _wait_for_all(*fetches: Awaitable[None]) -> None:
+    """Run the fetches in parallel and raise the first error once none of them is running any more."""
+    for result in await asyncio.gather(*fetches, return_exceptions=True):
+        if result is not None:
+            raise result
+
+
+def _raise_if_nothing_fetched(data: NetzNoeData, years: Mapping[int, YearResponse]) -> None:
+    """Raise if the day, week and year requests all failed, as they do while the portal can't be reached."""
+    if data.daily_date is None and data.week_start is None and not years:
+        raise NetzNoeApiError("every request failed")
+
+
 class NetzNoeCoordinator(DataUpdateCoordinator[NetzNoeData]):
     """Coordinator to fetch data from Netz NÖ Smart Meter portal."""
 
@@ -225,11 +241,11 @@ class NetzNoeCoordinator(DataUpdateCoordinator[NetzNoeData]):
         except NetzNoeAuthError as err:
             raise ConfigEntryAuthFailed("Authentication failed. Check credentials.") from err
         except NetzNoeMaintenanceError as err:
-            raise UpdateFailed(str(err), retry_after=1800) from err
+            raise UpdateFailed(str(err), retry_after=UNREACHABLE_RETRY_SECONDS) from err
         except NetzNoeRateLimitError as err:
             raise UpdateFailed("API rate limit exceeded", retry_after=300) from err
         except NetzNoeApiError as err:
-            raise UpdateFailed(f"Error communicating with API: {err}") from err
+            raise UpdateFailed(f"Error communicating with API: {err}", retry_after=UNREACHABLE_RETRY_SECONDS) from err
         return data
 
     async def _fetch_all_data(self) -> NetzNoeData:
@@ -243,8 +259,9 @@ class NetzNoeCoordinator(DataUpdateCoordinator[NetzNoeData]):
         newest day that has a split, which can be the day before.
 
         Each helper writes to its own fields on the shared NetzNoeData object.
-        _POLL_FATAL_ERRORS propagate immediately.
-        NetzNoeApiError is caught per-endpoint so partial data is preserved.
+        _POLL_FATAL_ERRORS propagate once the other requests are done.
+        NetzNoeApiError is caught per-endpoint so partial data is preserved,
+        but a poll that got no consumption at all fails, so it is retried soon.
 
         On the first refresh (during setup), raw data + statistics import are
         skipped to keep setup fast. A full refresh is scheduled right after.
@@ -266,10 +283,17 @@ class NetzNoeCoordinator(DataUpdateCoordinator[NetzNoeData]):
 
         if not full_refresh:
             _LOGGER.debug("First refresh — skipping raw data fetch, will schedule full refresh")
-            _ = await asyncio.gather(*tasks)
+            await _wait_for_all(*tasks)
+            _raise_if_nothing_fetched(data, years)
             return data
 
-        raw_records, _ = await asyncio.gather(self._fetch_raw(today, newest), asyncio.gather(*tasks))
+        raw_records: list[RawRecord] = []
+
+        async def fetch_raw() -> None:
+            raw_records.extend(await self._fetch_raw(today, newest))
+
+        await _wait_for_all(fetch_raw(), *tasks)
+        _raise_if_nothing_fetched(data, years)
         demand = demand_from_raw(raw_records)
         data.monthly_peak = self._month_peak = _month_peak(newest, demand, self._month_peak)
         _LOGGER.debug("Peak demand since %s: %s", newest.replace(day=1), data.monthly_peak)
