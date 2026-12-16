@@ -20,6 +20,7 @@ from typing import cast, final
 from freezegun.api import FrozenDateTimeFactory
 from homeassistant.components.recorder import get_instance
 from homeassistant.config_entries import ConfigEntryState
+from homeassistant.const import Platform
 from homeassistant.core import Event, EventStateChangedData, HomeAssistant, callback
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.event import async_track_state_change_event
@@ -86,9 +87,9 @@ class Simulation:
         await self._settle()
         return cast(dict[str, object], response)
 
-    def entity_id(self, key: str) -> str:
-        """Return the entity ID of a sensor by its key, like monthly_peak_demand."""
-        entity_id = er.async_get(self.hass).async_get_entity_id("sensor", DOMAIN, f"{self.meter_id}_{key}")
+    def entity_id(self, key: str, platform: Platform = Platform.SENSOR) -> str:
+        """Return the entity ID of an entity by its key, like monthly_peak_demand."""
+        entity_id = er.async_get(self.hass).async_get_entity_id(platform, DOMAIN, f"{self.meter_id}_{key}")
         assert entity_id is not None, key
         return entity_id
 
