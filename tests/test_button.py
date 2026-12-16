@@ -5,12 +5,15 @@ from __future__ import annotations
 from unittest.mock import AsyncMock, MagicMock
 
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
 
 from custom_components.netz_noe_smartmeter.button import NetzNoeRefreshButton
 from custom_components.netz_noe_smartmeter.const import DOMAIN
 from custom_components.netz_noe_smartmeter.coordinator import NetzNoeCoordinator
 
 from .conftest import MOCK_METER_ID
+from .simulation import Simulation
 
 
 def _make_button(hass: HomeAssistant) -> tuple[NetzNoeRefreshButton, MagicMock]:
@@ -44,11 +47,15 @@ def test_button_translation_key(hass: HomeAssistant) -> None:
     assert button.translation_key == "refresh"
 
 
-def test_button_device_info(hass: HomeAssistant) -> None:
-    """Test button is attached to the smart meter device."""
-    button, _ = _make_button(hass)
+async def test_button_is_on_the_smart_meter_device(hass: HomeAssistant, sim: Simulation) -> None:
+    """Test the button is on the smart meter's device."""
+    await sim.start("2026-11-11 10:00")
 
-    assert button.device_info is not None
-    identifiers = button.device_info.get("identifiers")
-    assert identifiers is not None
-    assert (DOMAIN, MOCK_METER_ID) in identifiers
+    entity_id = er.async_get(hass).async_get_entity_id("button", DOMAIN, f"{MOCK_METER_ID}_refresh")
+    assert entity_id is not None
+    entity = er.async_get(hass).async_get(entity_id)
+    assert entity is not None
+    assert entity.device_id is not None
+    device = dr.async_get(hass).async_get(entity.device_id)
+    assert device is not None
+    assert (DOMAIN, MOCK_METER_ID) in device.identifiers
