@@ -222,21 +222,32 @@ async def test_outage_within_the_month_is_caught_up(sim: Simulation, portal: Fak
     ]
 
 
-async def test_unreachable_portal_is_retried_before_the_next_poll(sim: Simulation, portal: FakePortal) -> None:
-    """Test a poll without a single answer makes the sensors unavailable, and they are back within the hour."""
+async def test_poll_without_data_is_retried_after_30_minutes(sim: Simulation, portal: FakePortal) -> None:
+    """Test a short outage during a poll doesn't cost the sensors the six hours until the next one."""
     await sim.start("2026-11-11 10:00")
     for endpoint in ("day", "week", "year", "raw"):
         portal.fail(endpoint)
-    await sim.run_until("2026-11-11 17:00")
+    await sim.run_until("2026-11-11 16:15")
     assert sim.state("daily_consumption") == "unavailable"
-    assert sim.state("yearly_consumption") == "unavailable"
 
     for endpoint in ("day", "week", "year", "raw"):
         portal.recover(endpoint)
-    await sim.run_until("2026-11-11 18:00")
+    await sim.run_until("2026-11-11 17:00")
 
     assert sim.state("daily_consumption") == "9.6"
     assert "unknown" not in sim.history("daily_consumption")
+
+
+async def test_long_outage_is_retried_once(sim: Simulation, portal: FakePortal) -> None:
+    """Test a portal that stays away gets one extra poll, then the regular ones."""
+    await sim.start("2026-11-11 10:00")
+    for endpoint in ("day", "week", "year", "raw"):
+        portal.fail(endpoint)
+    before = len(portal.requests_to("day"))
+
+    await sim.run_until("2026-11-12 09:00")
+
+    assert len(portal.requests_to("day")) - before == 4  # 16:00, the retry, then 6 and 12 hours after it
 
 
 async def test_outage_across_a_month_change_is_caught_up(sim: Simulation, portal: FakePortal) -> None:

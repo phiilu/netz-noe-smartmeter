@@ -762,26 +762,11 @@ async def test_raw_data_is_imported_when_everything_else_fails(hass: HomeAssista
 
     with (
         patch(f"{COORDINATOR}.async_import_raw_statistics", new_callable=AsyncMock) as mock_import,
-        pytest.raises(UpdateFailed, match="no consumption data"),
+        pytest.raises(UpdateFailed, match="No consumption data"),
     ):
         await coord._async_update_data()
 
     mock_import.assert_awaited_once()
-
-
-async def test_outage_warns_about_failed_requests_once(hass: HomeAssistant, caplog: pytest.LogCaptureFixture) -> None:
-    """Test the retries of an outage don't repeat the warnings of its first poll."""
-    api = _mock_api()
-    for endpoint in ("get_day", "get_week", "get_year", "get_raw"):
-        setattr(api, endpoint, AsyncMock(side_effect=NetzNoeApiError("server error")))
-    coord = _make_coordinator(hass, api)
-
-    await coord.async_refresh()
-    assert caplog.text.count("WARNING") == 4
-
-    caplog.clear()
-    await coord.async_refresh()
-    assert "WARNING" not in caplog.text
 
 
 async def test_update_data_rate_limit_raises_update_failed(
@@ -813,7 +798,7 @@ async def test_update_data_api_error_all_endpoints_fail(
     api.get_raw = AsyncMock(side_effect=NetzNoeApiError("server error"))
     coord = _make_coordinator(hass, api)
 
-    with pytest.raises(UpdateFailed, match="no consumption data") as exc_info:
+    with pytest.raises(UpdateFailed, match="No consumption data") as exc_info:
         await coord._async_update_data()
 
     assert exc_info.value.retry_after == 1800
@@ -825,18 +810,6 @@ async def test_update_data_login_error_raises_update_failed(
     """Test a login that fails for another reason than credentials aborts the poll."""
     api = _mock_api(get_day=AsyncMock(side_effect=NetzNoeLoginError("Connection error during login: connection reset")))
     coord = _make_coordinator(hass, api)
-
-    with pytest.raises(UpdateFailed, match="connection reset") as exc_info:
-        await coord._async_update_data()
-
-    assert exc_info.value.retry_after == 1800
-
-
-async def test_login_error_during_setup_leaves_the_retry_to_home_assistant(hass: HomeAssistant) -> None:
-    """Test a portal that is unreachable at startup is retried with Home Assistant's own, faster backoff."""
-    api = _mock_api(get_day=AsyncMock(side_effect=NetzNoeLoginError("Connection error during login: connection reset")))
-    coord = _make_coordinator(hass, api)
-    coord._first_refresh = True
 
     with pytest.raises(UpdateFailed, match="connection reset") as exc_info:
         await coord._async_update_data()
