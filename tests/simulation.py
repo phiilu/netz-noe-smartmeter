@@ -1,8 +1,8 @@
 """Run the integration against a FakePortal on a simulated clock.
 
 Weeks and months pass in seconds: `run_until` moves the frozen clock an hour
-at a time and fires the timers that are due, so every 6-hour poll runs like it
-would in Home Assistant. Times are local times in Europe/Vienna.
+at a time and fires the timers that are due, so every 6-hour poll and every
+retry of a failed one runs like it would in Home Assistant. Times are local times in Europe/Vienna.
 
     await sim.start("2026-11-29 10:00")
     await sim.run_until("2026-12-02 12:00")

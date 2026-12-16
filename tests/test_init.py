@@ -240,9 +240,14 @@ async def test_setup_entry_api_partial_failure(
     _patch_aiohttp: AsyncMock,
     _patch_api: AsyncMock,
 ) -> None:
-    """Test that setup succeeds when only some of the API calls fail."""
+    """Test that setup succeeds even when individual API calls fail.
+
+    The first refresh only logs warnings, so the entry loads; the full refresh
+    right after it fails and is retried.
+    """
     _patch_api.get_day = AsyncMock(side_effect=NetzNoeApiError("timeout"))
     _patch_api.get_week = AsyncMock(side_effect=NetzNoeApiError("timeout"))
+    _patch_api.get_year = AsyncMock(side_effect=NetzNoeApiError("timeout"))
     _patch_api.get_raw = AsyncMock(side_effect=NetzNoeApiError("timeout"))
 
     entry = _mock_entry()
@@ -251,25 +256,8 @@ async def test_setup_entry_api_partial_failure(
     await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
 
+    # Individual API failures are non-fatal; entry still loads with empty data
     assert entry.state is ConfigEntryState.LOADED
-
-
-async def test_setup_entry_is_retried_when_every_request_fails(
-    hass: HomeAssistant,
-    _patch_aiohttp: AsyncMock,
-    _patch_api: AsyncMock,
-) -> None:
-    """Test that setup is retried instead of loading an entry without any data."""
-    for endpoint in ("get_day", "get_week", "get_year", "get_raw"):
-        setattr(_patch_api, endpoint, AsyncMock(side_effect=NetzNoeApiError("timeout")))
-
-    entry = _mock_entry()
-    entry.add_to_hass(hass)
-
-    await hass.config_entries.async_setup(entry.entry_id)
-    await hass.async_block_till_done()
-
-    assert entry.state is ConfigEntryState.SETUP_RETRY
 
 
 _PEAK_RAW = [{"MeasuredValue": 0.9, "Endtime": "2026-11-07T12:15:00-08:00"}]

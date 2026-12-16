@@ -90,6 +90,9 @@ class NetzNoeRateLimitError(NetzNoeApiError):
     """API rate limit exceeded (HTTP 429)."""
 
 
+# aiohttp raises a plain TimeoutError when a request takes longer than the session's total timeout
+_CONNECTION_ERRORS = (aiohttp.ClientError, TimeoutError)
+
 _MAINTENANCE_MESSAGE = f"Portal is under maintenance (HTTP 999), see {PORTAL_URL}"
 
 
@@ -139,7 +142,7 @@ def energy_community_values(response: EnergyCommunityValues) -> tuple[list[float
     return response.get("selfCoverageValues") or [], response.get("gridUsageLeftoverValues") or []
 
 
-def _describe_client_error(err: aiohttp.ClientError) -> str:
+def _describe_client_error(err: aiohttp.ClientError | TimeoutError) -> str:
     """Return what went wrong without the request URL, whose query carries the meter id.
 
     aiohttp puts the URL into the text of response errors and connection timeouts.
@@ -238,7 +241,7 @@ class NetzNoeApi:
                 if resp.status == 999:
                     raise NetzNoeMaintenanceError(_MAINTENANCE_MESSAGE)
                 raise NetzNoeLoginError(f"Login failed with status {resp.status}")
-        except aiohttp.ClientError as err:
+        except _CONNECTION_ERRORS as err:
             raise NetzNoeLoginError(f"Connection error during login: {_describe_client_error(err)}") from err
 
     async def logout(self) -> None:
@@ -247,7 +250,7 @@ class NetzNoeApi:
             url = f"{BASE_URL}/{ENDPOINT_LOGOUT}"
             async with self._session.get(url) as resp:
                 _LOGGER.debug("Logout status: %s", resp.status)
-        except aiohttp.ClientError:
+        except _CONNECTION_ERRORS:
             pass
 
     async def _login_unless_renewed(self, seen: int) -> None:
@@ -303,7 +306,7 @@ class NetzNoeApi:
                 if resp.status != 200:
                     raise NetzNoeApiError(f"API error {resp.status} for {endpoint}")
                 return cast(object, await resp.json())
-        except aiohttp.ClientError as err:
+        except _CONNECTION_ERRORS as err:
             raise NetzNoeApiError(f"Connection error for {endpoint}: {_describe_client_error(err)}") from err
 
     async def _get_total(self, endpoint: str, params: dict[str, str], *, record_shape: bool) -> dict[str, object]:

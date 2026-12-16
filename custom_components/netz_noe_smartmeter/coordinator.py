@@ -173,16 +173,14 @@ class NetzNoeData:
 
 
 async def _wait_for_all(*fetches: Awaitable[None]) -> None:
-    """Run the fetches in parallel and raise the first error once none of them is running any more."""
-    for result in await asyncio.gather(*fetches, return_exceptions=True):
-        if result is not None:
-            raise result
+    """Run the fetches in parallel and raise their error once none of them is running any more.
 
-
-def _raise_if_nothing_fetched(data: NetzNoeData, years: Mapping[int, YearResponse]) -> None:
-    """Raise if the day, week and year requests all failed, as they do while the portal can't be reached."""
-    if data.daily_date is None and data.week_start is None and not years:
-        raise NetzNoeApiError("every request failed")
+    Rejected credentials win over other errors, because they must not be retried.
+    """
+    results = await asyncio.gather(*fetches, return_exceptions=True)
+    errors = [result for result in results if result is not None]
+    if errors:
+        raise next((err for err in errors if isinstance(err, NetzNoeAuthError)), errors[0])
 
 
 class NetzNoeCoordinator(DataUpdateCoordinator[NetzNoeData]):
@@ -235,7 +233,12 @@ class NetzNoeCoordinator(DataUpdateCoordinator[NetzNoeData]):
 
     @override
     async def _async_update_data(self) -> NetzNoeData:
-        """Fetch data from the API."""
+        """Fetch data from the API.
+
+        An unreachable portal is retried soon. During setup Home Assistant
+        retries on its own, and faster.
+        """
+        retry_after = None if self._first_refresh else UNREACHABLE_RETRY_SECONDS
         try:
             data = await self._fetch_all_data()
         except NetzNoeAuthError as err:
@@ -245,7 +248,7 @@ class NetzNoeCoordinator(DataUpdateCoordinator[NetzNoeData]):
         except NetzNoeRateLimitError as err:
             raise UpdateFailed("API rate limit exceeded", retry_after=300) from err
         except NetzNoeApiError as err:
-            raise UpdateFailed(f"Error communicating with API: {err}", retry_after=UNREACHABLE_RETRY_SECONDS) from err
+            raise UpdateFailed(f"Error communicating with API: {err}", retry_after=retry_after) from err
         return data
 
     async def _fetch_all_data(self) -> NetzNoeData:
@@ -261,7 +264,7 @@ class NetzNoeCoordinator(DataUpdateCoordinator[NetzNoeData]):
         Each helper writes to its own fields on the shared NetzNoeData object.
         _POLL_FATAL_ERRORS propagate once the other requests are done.
         NetzNoeApiError is caught per-endpoint so partial data is preserved,
-        but a poll that got no consumption at all fails, so it is retried soon.
+        but a full refresh without day, week and year data fails, so it is retried soon.
 
         On the first refresh (during setup), raw data + statistics import are
         skipped to keep setup fast. A full refresh is scheduled right after.
@@ -284,16 +287,10 @@ class NetzNoeCoordinator(DataUpdateCoordinator[NetzNoeData]):
         if not full_refresh:
             _LOGGER.debug("First refresh — skipping raw data fetch, will schedule full refresh")
             await _wait_for_all(*tasks)
-            _raise_if_nothing_fetched(data, years)
             return data
 
         raw_records: list[RawRecord] = []
-
-        async def fetch_raw() -> None:
-            raw_records.extend(await self._fetch_raw(today, newest))
-
-        await _wait_for_all(fetch_raw(), *tasks)
-        _raise_if_nothing_fetched(data, years)
+        await _wait_for_all(self._fetch_raw(today, newest, raw_records), *tasks)
         demand = demand_from_raw(raw_records)
         data.monthly_peak = self._month_peak = _month_peak(newest, demand, self._month_peak)
         _LOGGER.debug("Peak demand since %s: %s", newest.replace(day=1), data.monthly_peak)
@@ -326,7 +323,14 @@ class NetzNoeCoordinator(DataUpdateCoordinator[NetzNoeData]):
             except Exception:
                 _LOGGER.exception("Failed to import energy community statistics")
 
+        if data.daily_date is None and data.week_start is None and not years:
+            raise NetzNoeApiError("no consumption data")
         return data
+
+    @property
+    def _failed_request_level(self) -> int:
+        """Return the log level for a failed request: the retries of a failed poll don't repeat its warnings."""
+        return logging.WARNING if self.last_update_success else logging.DEBUG
 
     def _in_energy_community(self, data: NetzNoeData) -> bool:
         """Return whether the meter is in an energy community.
@@ -388,7 +392,7 @@ class NetzNoeCoordinator(DataUpdateCoordinator[NetzNoeData]):
             except _POLL_FATAL_ERRORS:
                 raise
             except NetzNoeApiError as err:
-                _LOGGER.warning("Failed to fetch day data for %s: %s", fetch_date, err)
+                _LOGGER.log(self._failed_request_level, "Failed to fetch day data for %s: %s", fetch_date, err)
                 return
 
     async def _fetch_previous_day_split(self, data: NetzNoeData, day: date) -> None:
@@ -445,7 +449,7 @@ class NetzNoeCoordinator(DataUpdateCoordinator[NetzNoeData]):
         except _POLL_FATAL_ERRORS:
             raise
         except NetzNoeApiError as err:
-            _LOGGER.warning("Failed to fetch week data: %s", err)
+            _LOGGER.log(self._failed_request_level, "Failed to fetch week data: %s", err)
 
     async def _fetch_current_year(self, data: NetzNoeData, newest: date, years: dict[int, YearResponse]) -> None:
         """Fetch the year containing the newest day for monthly/yearly totals, keeping the response in years."""
@@ -465,7 +469,7 @@ class NetzNoeCoordinator(DataUpdateCoordinator[NetzNoeData]):
         except _POLL_FATAL_ERRORS:
             raise
         except NetzNoeApiError as err:
-            _LOGGER.warning("Failed to fetch year data: %s", err)
+            _LOGGER.log(self._failed_request_level, "Failed to fetch year data: %s", err)
 
     async def _fetch_prev_year(self, data: NetzNoeData, newest: date, years: dict[int, YearResponse]) -> None:
         """Fetch the year before the newest day for invoice comparison, keeping the response in years."""
@@ -482,10 +486,10 @@ class NetzNoeCoordinator(DataUpdateCoordinator[NetzNoeData]):
         except NetzNoeApiError as err:
             _LOGGER.debug("No previous year data for %d: %s", prev_year, err)
 
-    async def _fetch_raw(self, today: date, newest: date) -> list[RawRecord]:
-        """Fetch the 15-min data from where the statistics end, or the newest day's month if earlier, in one request.
+    async def _fetch_raw(self, today: date, newest: date, records: list[RawRecord]) -> None:
+        """Add the 15-min data to records, from where the statistics end or the newest day's month if earlier.
 
-        The month's peak needs the whole month. After an outage the statistics
+        It is one request. The month's peak needs the whole month. After an outage the statistics
         catch up at most RAW_MAX_DAYS; the backfill fills in anything older.
         """
         raw_start = newest.replace(day=1)
@@ -505,12 +509,11 @@ class NetzNoeCoordinator(DataUpdateCoordinator[NetzNoeData]):
                 )
             raw_start = min(raw_start, max(imported_day, oldest))
         try:
-            return await self.api.get_raw(self.meter_id, raw_start, today)
+            records.extend(await self.api.get_raw(self.meter_id, raw_start, today))
         except _POLL_FATAL_ERRORS:
             raise
         except NetzNoeApiError as err:
-            _LOGGER.warning("Failed to fetch raw data: %s", err)
-            return []
+            _LOGGER.log(self._failed_request_level, "Failed to fetch raw data: %s", err)
 
 
 type NetzNoeConfigEntry = ConfigEntry[NetzNoeCoordinator]
