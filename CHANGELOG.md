@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.1](https://github.com/phiilu/netz-noe-smartmeter/compare/v0.5.0...v0.5.1) (2026-12-16)
+
+
+### Bug Fixes
+
+* sensors no longer stay unknown for hours when the portal can't be reached ([#76](https://github.com/phiilu/netz-noe-smartmeter/issues/76)) ([55b36c6](https://github.com/phiilu/netz-noe-smartmeter/commit/55b36c6ad25610b3295073dda86477a0b1858089))
+
 ## [0.5.0](https://github.com/phiilu/netz-noe-smartmeter/compare/v0.4.0...v0.5.0) (2026-12-14)
 
 
