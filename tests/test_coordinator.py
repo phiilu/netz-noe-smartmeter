@@ -394,13 +394,22 @@ async def test_update_data_energy_community_fetch_auth_error(hass: HomeAssistant
 @pytest.mark.usefixtures("sunday")
 @pytest.mark.parametrize(
     ("side_effect", "raises"),
-    [(RuntimeError("db error"), None), (NetzNoeAuthError("Invalid"), ConfigEntryAuthFailed)],
-    ids=["import_error_logged", "fetch_auth_error_raised"],
+    [
+        (RuntimeError("db error"), None),
+        (NetzNoeApiError("API error 500"), None),
+        (NetzNoeRateLimitError("API rate limit exceeded"), None),
+        (NetzNoeAuthError("Invalid"), ConfigEntryAuthFailed),
+    ],
+    ids=["import_error_logged", "fetch_error_logged", "rate_limit_logged", "fetch_auth_error_raised"],
 )
 async def test_update_data_energy_community_import(
-    hass: HomeAssistant, mock_ec_import: AsyncMock, side_effect: Exception, raises: type[Exception] | None
+    hass: HomeAssistant,
+    mock_ec_import: AsyncMock,
+    caplog: pytest.LogCaptureFixture,
+    side_effect: Exception,
+    raises: type[Exception] | None,
 ) -> None:
-    """Test the newest day's split is imported on a full refresh: import errors are logged, poll-fatal ones raised."""
+    """Test the newest day's split is imported on a full refresh: only rejected credentials fail the poll."""
     api = _eeg_api({date(2026, 11, 14): MOCK_EEG_DAY_RESPONSE})
     coord = _make_coordinator(hass, api)
     mock_ec_import.side_effect = side_effect
@@ -408,6 +417,8 @@ async def test_update_data_energy_community_import(
     if raises is None:
         data = await coord._async_update_data()
         assert data.daily_split == EnergyCommunitySplit(9.673, 23.778, date(2026, 11, 14))
+        incomplete = "Energy community statistics are incomplete until the next poll" in caplog.text
+        assert incomplete is isinstance(side_effect, NetzNoeApiError)
     else:
         with pytest.raises(raises):
             await coord._async_update_data()
@@ -432,13 +443,21 @@ async def test_first_refresh_skips_energy_community_requests(hass: HomeAssistant
 
 
 async def test_fetch_energy_community_day(hass: HomeAssistant) -> None:
-    """Test the import's fetch function returns the day's split, None without one, and asks for no response shape."""
-    api = _eeg_api({date(2026, 11, 13): MOCK_EEG_DAY_RESPONSE, date(2026, 11, 14): _DAY_WITHOUT_SPLIT})
+    """Test the import's fetch function: the day's split, None only without one, and no response shape."""
+    api = _eeg_api(
+        {
+            date(2026, 11, 12): NetzNoeApiError("API error 500"),
+            date(2026, 11, 13): MOCK_EEG_DAY_RESPONSE,
+            date(2026, 11, 14): _DAY_WITHOUT_SPLIT,
+        }
+    )
     coord = _make_coordinator(hass, api)
 
     assert await coord._fetch_energy_community_day(date(2026, 11, 13)) == _EC_DAY_13
     assert await coord._fetch_energy_community_day(date(2026, 11, 14)) is None
     api.get_day.assert_awaited_with(MOCK_METER_ID, date(2026, 11, 14), record_shape=False)
+    with pytest.raises(NetzNoeApiError):
+        _ = await coord._fetch_energy_community_day(date(2026, 11, 12))
 
 
 # -- _async_update_data: rejected credentials --

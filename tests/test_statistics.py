@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Awaitable, Callable
+from contextlib import AbstractContextManager, nullcontext
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from functools import partial
 from itertools import pairwise
+from typing import cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -34,6 +36,7 @@ from custom_components.netz_noe_smartmeter.statistics import (
     _aggregate_to_hourly,
     _build_metadata,
     _detect_earliest_data,
+    _energy_community_metadata,
     _get_last_sum_and_end,
     _parse_raw_to_intervals,
     async_apply_statistic_names,
@@ -883,8 +886,11 @@ async def _run_import(
     hass: HomeAssistant,
     *,
     imported_until: date | None = None,
+    leftover_until: date | None = None,
     fetch_day: AsyncMock | None = None,
     newest: EnergyCommunityDay | None = None,
+    pause: AsyncMock | None = None,
+    raises: AbstractContextManager[object] | None = None,
 ) -> tuple[MagicMock, AsyncMock]:
     """Import up to 14 Nov 2026 with both statistics imported until the start of a day; return the mocks.
 
@@ -894,11 +900,25 @@ async def _run_import(
     last_stats = {}
     if imported_until is not None:
         end = _local_midnight_utc(imported_until)
-        last_stats = {SELF_COVERAGE_ID: [{"sum": 10.0, "end": end}], GRID_LEFTOVER_ID: [{"sum": 20.0, "end": end}]}
-    with patch(PATCH_GET_INSTANCE) as mock_inst, patch(PATCH_ADD_STATS) as mock_add:
+        leftover_end = _local_midnight_utc(leftover_until or imported_until)
+        last_stats = {
+            SELF_COVERAGE_ID: [{"sum": 10.0, "end": end}],
+            GRID_LEFTOVER_ID: [{"sum": 20.0, "end": leftover_end}],
+        }
+    with (
+        patch(PATCH_GET_INSTANCE) as mock_inst,
+        patch(PATCH_ADD_STATS) as mock_add,
+        patch("custom_components.netz_noe_smartmeter.statistics.asyncio.sleep", pause or AsyncMock()),
+        raises or nullcontext(),
+    ):
         mock_inst.return_value.async_add_executor_job = AsyncMock(return_value=last_stats)
         await async_import_energy_community_statistics(hass, "meter1", newest or _ec_day(date(2026, 11, 14)), fetch_day)
     return mock_add, fetch_day
+
+
+def _days(first: date, last: date) -> list[date]:
+    """Return the days from first to last."""
+    return [first + timedelta(days=number) for number in range((last - first).days + 1)]
 
 
 @pytest.mark.parametrize(
@@ -966,20 +986,139 @@ async def test_import_energy_community_waits_for_late_day(
 @pytest.mark.parametrize(
     ("imported_until", "fetched"),
     [
-        (date(2026, 11, 2), [date(2026, 11, 10), date(2026, 11, 11), date(2026, 11, 12), date(2026, 11, 13)]),
+        (date(2026, 11, 10), _days(date(2026, 11, 10), date(2026, 11, 13))),
+        (
+            date(2026, 11, 2),
+            [*_days(date(2026, 11, 10), date(2026, 11, 13)), *_days(date(2026, 11, 2), date(2026, 11, 9))],
+        ),
+        (
+            date(2026, 9, 1),
+            [*_days(date(2026, 11, 10), date(2026, 11, 13)), *_days(date(2026, 10, 15), date(2026, 11, 9))],
+        ),
         (date(2026, 11, 14), []),
         (date(2026, 11, 15), []),
     ],
-    ids=["five_days_at_most", "newest_day_next", "up_to_date"],
+    ids=["recent_days", "outage", "31_days_at_most", "newest_day_next", "up_to_date"],
 )
 async def test_import_energy_community_fetched_days(
     hass: HomeAssistant, imported_until: date, fetched: list[date]
 ) -> None:
-    """Test which days are fetched: at most five days back, so a day without a split cannot block it forever."""
+    """Test which days are fetched: the ones that may still be late first, at most 31 days with the newest."""
     mock_add, fetch_day = await _run_import(hass, imported_until=imported_until)
 
     assert [call.args[0] for call in fetch_day.await_args_list] == fetched
     assert mock_add.called is (imported_until <= date(2026, 11, 14))
+
+
+async def test_import_energy_community_after_an_outage(hass: HomeAssistant) -> None:
+    """Test the days of an outage are imported in order, without the one the portal never got a split for."""
+
+    def fetch(day: date) -> EnergyCommunityDay | None:
+        return None if day == date(2026, 11, 5) else _ec_day(day)
+
+    mock_add, _ = await _run_import(hass, imported_until=date(2026, 11, 2), fetch_day=AsyncMock(side_effect=fetch))
+
+    _, rows = _imports_by_statistic(mock_add)[SELF_COVERAGE_ID]
+    days = [day for day in _days(date(2026, 11, 2), date(2026, 11, 14)) if day != date(2026, 11, 5)]
+    assert [row["start"] for row in rows[::24]] == [_local_midnight_utc(day) for day in days]
+    assert rows[-1]["sum"] == pytest.approx(10.0 + 24 * len(days))
+
+
+async def test_import_energy_community_statistics_end_on_different_days(hass: HomeAssistant) -> None:
+    """Test the import resumes where the shorter statistic ends and adds only what each one is missing."""
+    mock_add, fetch_day = await _run_import(hass, imported_until=date(2026, 11, 13), leftover_until=date(2026, 11, 12))
+
+    assert [call.args[0] for call in fetch_day.await_args_list] == [date(2026, 11, 12), date(2026, 11, 13)]
+    imports = _imports_by_statistic(mock_add)
+    assert imports[SELF_COVERAGE_ID][1][0]["start"] == _local_midnight_utc(date(2026, 11, 13))
+    assert imports[GRID_LEFTOVER_ID][1][0]["start"] == _local_midnight_utc(date(2026, 11, 12))
+
+
+@pytest.mark.parametrize(
+    ("imported_until", "pauses", "warned"),
+    [(date(2026, 11, 10), 0, False), (date(2026, 10, 15), 26, False), (date(2026, 10, 14), 26, True)],
+    ids=["recent_days", "31_days", "longer"],
+)
+async def test_import_energy_community_paces_an_outage(
+    hass: HomeAssistant, caplog: pytest.LogCaptureFixture, imported_until: date, pauses: int, warned: bool
+) -> None:
+    """Test the requests for older days are 3 seconds apart, and a longer outage points to the backfill."""
+    pause = AsyncMock()
+
+    _ = await _run_import(hass, imported_until=imported_until, pause=pause)
+
+    assert [call.args[0] for call in pause.await_args_list] == [3] * pauses
+    assert ("backfill_statistics adds the rest" in caplog.text) is warned
+
+
+async def test_import_energy_community_late_day_after_an_outage(hass: HomeAssistant) -> None:
+    """Test waiting for a late day does not fetch the days of the outage on every poll."""
+    fetch_day = AsyncMock(return_value=None)
+
+    mock_add, _ = await _run_import(hass, imported_until=date(2026, 11, 2), fetch_day=fetch_day)
+
+    fetch_day.assert_awaited_once_with(date(2026, 11, 10))
+    mock_add.assert_not_called()
+
+
+@pytest.mark.parametrize("error", [NetzNoeApiError("API error 500"), NetzNoeRateLimitError("API rate limit exceeded")])
+async def test_import_energy_community_failed_request_keeps_progress(
+    hass: HomeAssistant, error: NetzNoeApiError
+) -> None:
+    """Test a failed request is no day without a split: the days before it are imported, the next poll goes on there."""
+
+    def fetch(day: date) -> EnergyCommunityDay:
+        if day == date(2026, 11, 5):
+            raise error
+        return _ec_day(day)
+
+    fetch_day = AsyncMock(side_effect=fetch)
+    mock_add, _ = await _run_import(
+        hass, imported_until=date(2026, 11, 2), fetch_day=fetch_day, raises=pytest.raises(type(error))
+    )
+
+    assert fetch_day.await_args_list[-1].args == (date(2026, 11, 5),)
+    _, rows = _imports_by_statistic(mock_add)[SELF_COVERAGE_ID]
+    assert rows[0]["start"] == _local_midnight_utc(date(2026, 11, 2))
+    assert rows[-1]["start"] == _local_midnight_utc(date(2026, 11, 5)) - timedelta(hours=1)
+
+
+async def test_import_energy_community_failed_recent_day(hass: HomeAssistant) -> None:
+    """Test a failed request for one of the last days imports nothing, so the day is not lost."""
+    fetch_day = AsyncMock(side_effect=NetzNoeApiError("API error 500"))
+
+    mock_add, _ = await _run_import(
+        hass, imported_until=date(2026, 11, 2), fetch_day=fetch_day, raises=pytest.raises(NetzNoeApiError)
+    )
+
+    fetch_day.assert_awaited_once_with(date(2026, 11, 10))
+    mock_add.assert_not_called()
+
+
+async def test_import_energy_community_during_a_backfill(hass: HomeAssistant) -> None:
+    """Test the import continues the sum of a backfill that replaced the statistics while it fetched the days."""
+    metadata = _energy_community_metadata(hass, "meter1")
+    midnight = _local_midnight_utc(date(2026, 11, 13))
+
+    def _replace(sum_: float) -> None:
+        for meta in metadata:
+            async_add_external_statistics(
+                hass, meta, [{"start": midnight - timedelta(hours=1), "state": 1.0, "sum": sum_}]
+            )
+
+    async def _fetch(day: date) -> EnergyCommunityDay:
+        _replace(500.0)
+        await async_wait_recording_done(hass)
+        return _ec_day(day)
+
+    _replace(10.0)
+    await async_wait_recording_done(hass)
+    await async_import_energy_community_statistics(hass, "meter1", _ec_day(date(2026, 11, 14)), _fetch)
+    await async_wait_recording_done(hass)
+
+    diagnostics = await async_get_statistics_diagnostics(hass, "meter1")
+    community = cast(dict[str, dict[str, object]], diagnostics["energy_community"])
+    assert community["self_coverage"]["last_sum"] == pytest.approx(500.0 + 48)
 
 
 async def test_import_energy_community_day_clocks_change(hass: HomeAssistant) -> None:

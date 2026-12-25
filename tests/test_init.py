@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Callable, Generator
 from datetime import UTC, datetime
@@ -97,6 +98,35 @@ async def test_async_setup_registers_service(hass: HomeAssistant) -> None:
 # -- async_setup_entry / async_unload_entry --
 
 
+async def test_full_refresh_runs_in_the_background(
+    hass: HomeAssistant, _patch_aiohttp: AsyncMock, _patch_api: MagicMock
+) -> None:
+    """Test a slow full refresh after setup does not hold up Home Assistant's start, and an unload ends it."""
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def _slow(*_args: object, **_kwargs: object) -> None:
+        started.set()
+        try:
+            _ = await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    _patch_api.get_raw = AsyncMock(side_effect=_slow)
+    entry = _mock_entry()
+    entry.add_to_hass(hass)
+
+    async with asyncio.timeout(10):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        _ = await started.wait()
+        await hass.async_block_till_done()
+        assert not cancelled.is_set()
+
+        assert await hass.config_entries.async_unload(entry.entry_id)
+        _ = await cancelled.wait()
+
+
 async def test_setup_and_unload_entry(
     hass: HomeAssistant,
     _patch_aiohttp: AsyncMock,
@@ -108,7 +138,7 @@ async def test_setup_and_unload_entry(
     entry.add_to_hass(hass)
 
     await hass.config_entries.async_setup(entry.entry_id)
-    await hass.async_block_till_done()
+    await hass.async_block_till_done(wait_background_tasks=True)
 
     assert entry.state is ConfigEntryState.LOADED
     assert entry.runtime_data is not None
@@ -126,7 +156,7 @@ async def test_setup_and_unload_entry(
 
     # Unload
     await hass.config_entries.async_unload(entry.entry_id)
-    await hass.async_block_till_done()
+    await hass.async_block_till_done(wait_background_tasks=True)
 
     assert entry.state is ConfigEntryState.NOT_LOADED
     # Session should be closed
@@ -158,7 +188,7 @@ async def test_setup_without_energy_community_adds_no_community_sensors(
     entry.add_to_hass(hass)
 
     await hass.config_entries.async_setup(entry.entry_id)
-    await hass.async_block_till_done()
+    await hass.async_block_till_done(wait_background_tasks=True)
 
     assert entry.state is ConfigEntryState.LOADED
     assert all(entity_id is None for entity_id in _energy_community_entity_ids(hass).values())
@@ -175,7 +205,7 @@ async def test_setup_with_energy_community_adds_community_sensors(
     entry.add_to_hass(hass)
 
     await hass.config_entries.async_setup(entry.entry_id)
-    await hass.async_block_till_done()
+    await hass.async_block_till_done(wait_background_tasks=True)
 
     registry = er.async_get(hass)
     entity_ids = _energy_community_entity_ids(hass)
@@ -205,15 +235,15 @@ async def test_community_sensors_added_when_split_appears(
     entry = _mock_entry()
     entry.add_to_hass(hass)
     await hass.config_entries.async_setup(entry.entry_id)
-    await hass.async_block_till_done()
+    await hass.async_block_till_done(wait_background_tasks=True)
     assert _energy_community_entity_ids(hass)["daily_self_coverage"] is None
 
     _return_energy_community_split(_patch_api)
     with patch("custom_components.netz_noe_smartmeter.coordinator.async_import_raw_statistics"):
         await entry.runtime_data.async_refresh()
-        await hass.async_block_till_done()
+        await hass.async_block_till_done(wait_background_tasks=True)
         await entry.runtime_data.async_refresh()
-        await hass.async_block_till_done()
+        await hass.async_block_till_done(wait_background_tasks=True)
 
     assert all(entity_id is not None for entity_id in _energy_community_entity_ids(hass).values())
     assert "already exists" not in caplog.text
@@ -234,7 +264,7 @@ async def test_setup_entry_auth_failure(
     entry.add_to_hass(hass)
 
     await hass.config_entries.async_setup(entry.entry_id)
-    await hass.async_block_till_done()
+    await hass.async_block_till_done(wait_background_tasks=True)
 
     assert entry.state is ConfigEntryState.SETUP_ERROR
 
@@ -258,7 +288,7 @@ async def test_setup_entry_api_partial_failure(
     entry.add_to_hass(hass)
 
     await hass.config_entries.async_setup(entry.entry_id)
-    await hass.async_block_till_done()
+    await hass.async_block_till_done(wait_background_tasks=True)
 
     # Individual API failures are non-fatal; entry still loads with empty data
     assert entry.state is ConfigEntryState.LOADED
@@ -342,7 +372,7 @@ async def test_peak_sensors_restore_until_full_refresh(
     _ = async_track_state_change_event(hass, [peak_id, time_id], _record)
 
     await hass.config_entries.async_setup(entry.entry_id)
-    await hass.async_block_till_done()
+    await hass.async_block_till_done(wait_background_tasks=True)
 
     assert written[peak_id] == expected_peaks
     assert written[time_id] == expected_times
@@ -377,7 +407,7 @@ async def test_backfill_service_success(
     entry.add_to_hass(hass)
 
     await hass.config_entries.async_setup(entry.entry_id)
-    await hass.async_block_till_done()
+    await hass.async_block_till_done(wait_background_tasks=True)
 
     with (
         patch(PATCH_BACKFILL, new_callable=AsyncMock) as mock_backfill,
@@ -410,7 +440,7 @@ async def test_backfill_service_energy_community(
     entry = _mock_entry()
     entry.add_to_hass(hass)
     await hass.config_entries.async_setup(entry.entry_id)
-    await hass.async_block_till_done()
+    await hass.async_block_till_done(wait_background_tasks=True)
     ec_result = {"total_entries": 48, "days_fetched": 2, "self_coverage_kwh": 1.5, "grid_leftover_kwh": 3.0}
 
     with (
@@ -442,7 +472,7 @@ async def test_backfill_service_energy_community_error(
     entry = _mock_entry()
     entry.add_to_hass(hass)
     await hass.config_entries.async_setup(entry.entry_id)
-    await hass.async_block_till_done()
+    await hass.async_block_till_done(wait_background_tasks=True)
 
     with (
         patch(PATCH_EC_BACKFILL, new_callable=AsyncMock, return_value={"error": "No energy community data found"}),
@@ -465,7 +495,7 @@ async def test_backfill_service_progress_callback_updates_coordinator_status(
     entry.add_to_hass(hass)
 
     await hass.config_entries.async_setup(entry.entry_id)
-    await hass.async_block_till_done()
+    await hass.async_block_till_done(wait_background_tasks=True)
 
     async def _backfill_with_progress(*args: object, **kwargs: object) -> dict[str, float | int]:
         progress_callback = cast(Callable[[str, int, int, int, str], None], kwargs["progress_callback"])
@@ -506,7 +536,7 @@ async def test_backfill_service_multiple_entries_require_config_entry_id(
     entry2.add_to_hass(hass)
 
     await hass.config_entries.async_setup(entry1.entry_id)
-    await hass.async_block_till_done()
+    await hass.async_block_till_done(wait_background_tasks=True)
 
     with patch(PATCH_BACKFILL, new_callable=AsyncMock) as mock_backfill:
         mock_backfill.return_value = {"imported_count": 1}
@@ -543,7 +573,7 @@ async def test_backfill_service_invalid_config_entry_id(
     entry.add_to_hass(hass)
 
     await hass.config_entries.async_setup(entry.entry_id)
-    await hass.async_block_till_done()
+    await hass.async_block_till_done(wait_background_tasks=True)
 
     with pytest.raises(ServiceValidationError, match="config_entry_id is not loaded"):
         await hass.services.async_call(
@@ -575,7 +605,7 @@ async def test_backfill_service_error(
     entry.add_to_hass(hass)
 
     await hass.config_entries.async_setup(entry.entry_id)
-    await hass.async_block_till_done()
+    await hass.async_block_till_done(wait_background_tasks=True)
 
     with (
         patch(PATCH_BACKFILL, new_callable=AsyncMock, return_value=return_value, side_effect=side_effect),
@@ -604,7 +634,7 @@ async def test_backfill_service_unexpected_exception_sets_summary(
     entry.add_to_hass(hass)
 
     await hass.config_entries.async_setup(entry.entry_id)
-    await hass.async_block_till_done()
+    await hass.async_block_till_done(wait_background_tasks=True)
 
     with (
         patch(PATCH_BACKFILL, new_callable=AsyncMock, side_effect=RuntimeError("boom")),
@@ -639,13 +669,13 @@ async def test_entry_title_applied_on_setup_and_rename(
 
     with patch(PATCH_ADD_STATS) as mock_add:
         await hass.config_entries.async_setup(entry.entry_id)
-        await hass.async_block_till_done()
+        await hass.async_block_till_done(wait_background_tasks=True)
         assert [c.args[1]["name"] for c in mock_add.call_args_list] == ["Smart Meter", "Smart Meter Leistung"]
         assert all(c.args[2] == [] for c in mock_add.call_args_list)
         mock_add.reset_mock()
 
         _ = hass.config_entries.async_update_entry(entry, title="Einspeisung")
-        await hass.async_block_till_done()
+        await hass.async_block_till_done(wait_background_tasks=True)
 
     assert [(c.args[1]["statistic_id"], c.args[1]["name"]) for c in mock_add.call_args_list] == [
         (statistic_id_for(MOCK_METER_ID), "Einspeisung"),
@@ -677,7 +707,7 @@ async def _setup_1_1_entry(hass: HomeAssistant, entry: MockConfigEntry) -> str:
     """Set up a minor version 1 entry and return the statistic ID it was migrated to."""
     entry.add_to_hass(hass)
     await hass.config_entries.async_setup(entry.entry_id)
-    await hass.async_block_till_done()
+    await hass.async_block_till_done(wait_background_tasks=True)
     assert entry.state is ConfigEntryState.LOADED
     assert entry.minor_version == 2
     return entry.data[CONF_STATISTIC_ID]

@@ -85,8 +85,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: NetzNoeConfigEntry) -> b
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
-    # Schedule a full refresh (including raw data + statistics) now that setup is done
-    _ = hass.async_create_task(coordinator.async_request_refresh())
+    # Full refresh (including raw data + statistics) now that setup is done. In the background, because
+    # it can take minutes after an outage: Home Assistant's start doesn't wait for it, an unload cancels it.
+    _ = entry.async_create_background_task(hass, coordinator.async_refresh(), f"{DOMAIN} full refresh")
 
     return True
 

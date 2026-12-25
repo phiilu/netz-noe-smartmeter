@@ -31,7 +31,7 @@ PATCH_COOKIE_JAR = "custom_components.netz_noe_smartmeter.aiohttp.CookieJar"
 
 async def _compile(hass: HomeAssistant) -> None:
     """Commit pending states and compile statistics for the current 5-minute slot."""
-    await hass.async_block_till_done()
+    await hass.async_block_till_done(wait_background_tasks=True)
     await async_wait_recording_done(hass)
     do_adhoc_statistics(hass, start=get_start_time(dt_util.utcnow()))
     await async_wait_recording_done(hass)
@@ -67,7 +67,7 @@ async def test_sum_statistics_follow_period_rollovers(
         patch(PATCH_API_CLS, return_value=api),
     ):
         assert await hass.config_entries.async_setup(entry.entry_id)
-        await hass.async_block_till_done()
+        await hass.async_block_till_done(wait_background_tasks=True)
     coordinator: NetzNoeCoordinator = entry.runtime_data
     refresh: Callable[[], Awaitable[None]] = coordinator.async_refresh
 

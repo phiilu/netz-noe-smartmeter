@@ -55,8 +55,10 @@ BACKFILL_MAX_DELAY_SECONDS = 120
 # The portal has no data before this year
 EARLIEST_DATA_YEAR = 2015
 
-# Days the energy community import looks back for days it has not imported yet
-ENERGY_COMMUNITY_CATCH_UP_DAYS = 5
+# Days the energy community import covers at most, one request each, for example after an outage
+ENERGY_COMMUNITY_CATCH_UP_DAYS = 31
+# The newest of them, where a day without a split may still get one
+ENERGY_COMMUNITY_LATE_DAYS = 5
 
 
 class EnergyCommunityBackfillResult(TypedDict, total=False):
@@ -334,26 +336,62 @@ async def async_import_energy_community_statistics(
 ) -> None:
     """Import the energy community split up to the newest day as hourly statistics (incremental).
 
-    The portal publishes the split later than the consumption, so the import
-    resumes after the last imported hour and stops at the first day without a
-    split; that day is fetched again on the next poll. fetch_day gets the days
-    missing before the newest one, at most ENERGY_COMMUNITY_CATCH_UP_DAYS back.
+    The import resumes after the last imported hour, at most
+    ENERGY_COMMUNITY_CATCH_UP_DAYS back, and gets the days missing before the
+    newest one from fetch_day. The portal publishes the split later than the
+    consumption, so nothing is imported while one of the last
+    ENERGY_COMMUNITY_LATE_DAYS has none; the next poll tries again. An older
+    day without a split won't get one anymore and is skipped.
     """
     metadata = _energy_community_metadata(hass, meter_id)
     last_stats = await asyncio.gather(*(_get_last_sum_and_end(hass, meta["statistic_id"]) for meta in metadata))
 
-    days: list[EnergyCommunityDay] = []
+    older: list[EnergyCommunityDay] = []
+    recent: list[EnergyCommunityDay] = []
     if all(last_end is not None for _, last_end in last_stats):
         resume = dt_util.as_local(min(cast(datetime, last_end) for _, last_end in last_stats)).date()
-        current = max(resume, newest.day - timedelta(days=ENERGY_COMMUNITY_CATCH_UP_DAYS - 1))
-        while current < newest.day:
-            if (day := await fetch_day(current)) is None:
-                _LOGGER.debug("No energy community data for %s yet", current)
-                return
-            days.append(day)
-            current += timedelta(days=1)
-    days.append(newest)
+        oldest = max(resume, newest.day - timedelta(days=ENERGY_COMMUNITY_CATCH_UP_DAYS - 1))
+        oldest_late = max(resume, newest.day - timedelta(days=ENERGY_COMMUNITY_LATE_DAYS - 1))
 
+        # First, so that waiting for a late day doesn't repeat the requests for the older ones on every poll
+        for missing in _days_between(oldest_late, newest.day):
+            if (day := await fetch_day(missing)) is None:
+                _LOGGER.debug("No energy community data for %s yet", missing)
+                return
+            recent.append(day)
+
+        if resume < oldest:
+            _LOGGER.warning(
+                "The energy community statistics of the meter ending in %s end on %s;"
+                + " catching up the last %d days, backfill_statistics adds the rest",
+                meter_id[-4:],
+                resume,
+                ENERGY_COMMUNITY_CATCH_UP_DAYS,
+            )
+        try:
+            for missing in _days_between(oldest, oldest_late):
+                await asyncio.sleep(BACKFILL_DELAY_SECONDS)
+                if (day := await fetch_day(missing)) is not None:
+                    older.append(day)
+        except NetzNoeApiError:
+            await _import_energy_community_days(hass, metadata, older)  # the next poll goes on from there
+            raise
+    await _import_energy_community_days(hass, metadata, [*older, *recent, newest])
+
+
+def _days_between(start: date, end: date) -> list[date]:
+    """Return the days from start up to but not including end."""
+    return [start + timedelta(days=number) for number in range((end - start).days)]
+
+
+async def _import_energy_community_days(
+    hass: HomeAssistant, metadata: list[StatisticMetaData], days: list[EnergyCommunityDay]
+) -> None:
+    """Import the days as hourly statistics, on top of the last sum and after the last hour of each statistic.
+
+    Both are read right before, because a backfill can replace the statistics while the days are fetched.
+    """
+    last_stats = await asyncio.gather(*(_get_last_sum_and_end(hass, meta["statistic_id"]) for meta in metadata))
     for series, meta, (running_sum, last_end) in zip(ENERGY_COMMUNITY_SERIES, metadata, last_stats, strict=True):
         intervals = _energy_community_intervals(days, series, skip_before=last_end)
         if not intervals:

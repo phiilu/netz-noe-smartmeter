@@ -311,8 +311,10 @@ class NetzNoeCoordinator(DataUpdateCoordinator[NetzNoeData]):
                 await async_import_energy_community_statistics(
                     self.hass, self.meter_id, self._energy_community_day, self._fetch_energy_community_day
                 )
-            except _POLL_FATAL_ERRORS:
+            except NetzNoeAuthError:
                 raise
+            except NetzNoeApiError as err:  # also a rate limit: the poll has its data, the next one goes on
+                _LOGGER.warning("Energy community statistics are incomplete until the next poll: %s", err)
             except Exception:
                 _LOGGER.exception("Failed to import energy community statistics")
 
@@ -339,15 +341,8 @@ class NetzNoeCoordinator(DataUpdateCoordinator[NetzNoeData]):
         self._energy_community_day = ec_day
 
     async def _fetch_energy_community_day(self, day: date) -> EnergyCommunityDay | None:
-        """Fetch a day's energy community split, None if the portal has none for it or the request failed."""
-        try:
-            response = await self.api.get_day(self.meter_id, day, record_shape=False)
-        except _POLL_FATAL_ERRORS:
-            raise
-        except NetzNoeApiError as err:
-            _LOGGER.warning("Failed to fetch energy community data for %s: %s", day, err)
-            return None
-        return energy_community_day(day, response)
+        """Fetch a day's energy community split, None if the portal has none for it."""
+        return energy_community_day(day, await self.api.get_day(self.meter_id, day, record_shape=False))
 
     async def _fetch_day(self, data: NetzNoeData, today: date) -> None:
         """Fetch the newest day (yesterday, or 2 days ago while yesterday is not published yet).
@@ -387,7 +382,13 @@ class NetzNoeCoordinator(DataUpdateCoordinator[NetzNoeData]):
         """Use the energy community split of the day before the newest one, fetched only if no poll had it yet."""
         ec_day = self._energy_community_day
         if ec_day is None or ec_day.day != day:
-            ec_day = await self._fetch_energy_community_day(day)
+            try:
+                ec_day = await self._fetch_energy_community_day(day)
+            except _POLL_FATAL_ERRORS:
+                raise
+            except NetzNoeApiError as err:
+                _LOGGER.warning("Failed to fetch energy community data for %s: %s", day, err)
+                return
         if ec_day is None:
             _LOGGER.debug("No energy community data for %s either", day)
             return
