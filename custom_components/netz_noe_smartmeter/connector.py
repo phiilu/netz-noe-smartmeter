@@ -122,9 +122,16 @@ async def _download_issuer(leaf: x509.Certificate) -> x509.Certificate:
     """Download the certificate that signed `leaf`.
 
     The URL comes from an unverified certificate, so anyone may be behind it. The
-    request only goes to a public address, and the whole response is limited,
-    headers included (aiohttp before 3.13.4 reads endless headers). IPv4 is
-    enough, the portal has no other address.
+    request only goes to a public address, to keep it out of the local network.
+    IPv4 is enough, the portal has no other address.
+
+    The request is written by hand instead of using aiohttp, because this way
+    - the whole response is limited, headers included (aiohttp before 3.13.4,
+      which Home Assistant before 2026.4 ships, reads endless headers)
+    - it goes to the address that was checked, without a second DNS lookup that
+      could return a local one
+    - redirects, which could lead into the local network, are not followed
+    - nothing is decompressed, so a small response can't grow past the limit
     """
     url = _issuer_url(leaf)
     port = url.port or 80
