@@ -17,6 +17,7 @@ from custom_components.netz_noe_smartmeter.config_flow import (
     normalize_meter_id,
     validate_input,
 )
+from custom_components.netz_noe_smartmeter.connector import IssuerFetchingConnector
 from custom_components.netz_noe_smartmeter.const import CONF_METER_ID, DOMAIN
 
 from .common import MockConfigEntry
@@ -137,6 +138,7 @@ async def test_validate_input_success(hass: HomeAssistant) -> None:
 
     assert result == {"title": "Smart Meter 0000654321"}
     mock_client_session.assert_called_once()
+    assert isinstance(mock_client_session.call_args.kwargs["connector"], IssuerFetchingConnector)
     mock_api_cls.assert_called_once_with(session, "user@example.com", "secret")
     api.authenticate.assert_awaited_once_with()
     api.logout.assert_awaited_once()

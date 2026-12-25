@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 from typing import cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import aiohttp
 import pytest
 from freezegun.api import FrozenDateTimeFactory
 from homeassistant.components.recorder.models import StatisticData, StatisticMeanType, StatisticMetaData
@@ -25,6 +26,7 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.event import async_track_state_change_event
 
 from custom_components.netz_noe_smartmeter.api import NetzNoeApiError, NetzNoeAuthError
+from custom_components.netz_noe_smartmeter.connector import IssuerFetchingConnector
 from custom_components.netz_noe_smartmeter.const import CONF_STATISTIC_ID, DOMAIN, LEGACY_STATISTIC_ID
 from custom_components.netz_noe_smartmeter.sensor import ENERGY_COMMUNITY_SENSORS
 from custom_components.netz_noe_smartmeter.statistics import statistic_id_for
@@ -110,6 +112,8 @@ async def test_setup_and_unload_entry(
 
     assert entry.state is ConfigEntryState.LOADED
     assert entry.runtime_data is not None
+    session_kwargs = cast(MagicMock, aiohttp.ClientSession).call_args.kwargs
+    assert isinstance(session_kwargs["connector"], IssuerFetchingConnector)
 
     # Energy sensors must not trip HA's device class / state class validation
     entity_id = er.async_get(hass).async_get_entity_id("sensor", DOMAIN, f"{MOCK_METER_ID}_daily_consumption")
