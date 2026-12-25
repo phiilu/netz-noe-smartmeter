@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.5.2](https://github.com/phiilu/netz-noe-smartmeter/compare/v0.5.1...v0.5.2) (2026-12-25)
+
+
+### Bug Fixes
+
+* energy community statistics fill in outages of up to 31 days on their own ([#84](https://github.com/phiilu/netz-noe-smartmeter/issues/84)) ([414f18d](https://github.com/phiilu/netz-noe-smartmeter/commit/414f18d594e12da28691251b940191724996ee07))
+* sensors update again despite the portal's certificate error (CERTIFICATE_VERIFY_FAILED) ([#83](https://github.com/phiilu/netz-noe-smartmeter/issues/83)) ([10b7950](https://github.com/phiilu/netz-noe-smartmeter/commit/10b7950c78c9c4f5e09bfdfe1acd6cf001b53f70))
+
 ## [0.5.1](https://github.com/phiilu/netz-noe-smartmeter/compare/v0.5.0...v0.5.1) (2026-12-16)
 
 
