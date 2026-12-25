@@ -12,6 +12,7 @@ from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.typing import ConfigType
 
 from .api import NetzNoeApi
+from .connector import async_create_connector
 from .const import CONF_METER_ID, CONF_STATISTIC_ID, DOMAIN, LEGACY_STATISTIC_ID, NetzNoeConfigData
 from .coordinator import NetzNoeConfigEntry, NetzNoeCoordinator
 from .services import async_setup_services
@@ -63,7 +64,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: NetzNoeConfigEntry) -> b
     """Set up Netz NÖ Smart Meter from a config entry."""
     # Create a persistent cookie jar + session for this entry
     jar = aiohttp.CookieJar(unsafe=True)
-    session = aiohttp.ClientSession(cookie_jar=jar, timeout=API_REQUEST_TIMEOUT)
+    connector = await async_create_connector(hass)
+    session = aiohttp.ClientSession(connector=connector, cookie_jar=jar, timeout=API_REQUEST_TIMEOUT)
     config_data = cast(NetzNoeConfigData, cast(object, entry.data))
     api = NetzNoeApi(session, config_data[CONF_USERNAME], config_data[CONF_PASSWORD])
 
