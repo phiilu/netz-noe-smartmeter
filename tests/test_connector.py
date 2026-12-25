@@ -284,7 +284,7 @@ async def test_untrusted_issuer_is_rejected_after_a_recovery(
     attacker = _sign("Attacker", _sign("Intermediate"))  # claims to be issued by the real intermediate
     issuer_site.body = attacker.der
 
-    assert not await connector._add_issuer(connector._issuer_attempts, HOST, URL(url).port or 0)
+    assert not await connector._add_issuer(connector._last_attempt, HOST, URL(url).port or 0)
     evil_url = start_portal(_sign(HOST, attacker, ca=False))
     with pytest.raises(aiohttp.ClientConnectorCertificateError):
         _ = await _get(session, evil_url)
@@ -319,7 +319,9 @@ async def test_second_connection_is_verified(
     portal = _portal(tmp_path, attacker, real, attacker)
     with _running(portal), pytest.raises(aiohttp.ClientConnectorCertificateError):
         _ = await _get(session, _url(portal))
-    assert cast(IssuerFetchingConnector, session.connector)._issuer_added
+    attempt = cast(IssuerFetchingConnector, session.connector)._last_attempt
+    assert attempt
+    assert attempt.succeeded is True
     assert portal.requests == 0
 
 
@@ -373,7 +375,7 @@ async def test_unrelated_issuer_is_rejected(
     url = start_portal(_sign(HOST, root, ca=False, issuer_url=_issuer_url(issuer_site)))
     connector = cast(IssuerFetchingConnector, session.connector)
 
-    assert not await connector._add_issuer(0, HOST, URL(url).port or 0)
+    assert not await connector._add_issuer(None, HOST, URL(url).port or 0)
     assert issuer_site.requests == 1
 
 
@@ -388,7 +390,9 @@ async def test_wrong_host_is_rejected(
     with pytest.raises(aiohttp.ClientConnectorCertificateError):
         _ = await _get(session, url)
     assert issuer_site.requests == 1
-    assert not cast(IssuerFetchingConnector, session.connector)._issuer_added
+    attempt = cast(IssuerFetchingConnector, session.connector)._last_attempt
+    assert attempt
+    assert attempt.succeeded is False
 
 
 async def test_complete_chain_downloads_nothing(

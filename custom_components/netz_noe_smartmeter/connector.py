@@ -7,6 +7,7 @@ import logging
 import socket
 import ssl
 from collections.abc import Iterable
+from dataclasses import dataclass
 from ipaddress import IPv4Address
 from typing import TYPE_CHECKING, cast, override
 
@@ -39,6 +40,13 @@ async def async_create_connector(hass: HomeAssistant) -> IssuerFetchingConnector
     return IssuerFetchingConnector(await hass.async_add_executor_job(create_client_context))
 
 
+@dataclass(frozen=True, eq=False)
+class _Attempt:
+    """A finished attempt to add the intermediate. Each one is distinct, also with the same outcome."""
+
+    succeeded: bool
+
+
 class IssuerFetchingConnector(aiohttp.TCPConnector):
     """Connector that downloads a missing intermediate certificate, like browsers do.
 
@@ -48,24 +56,22 @@ class IssuerFetchingConnector(aiohttp.TCPConnector):
     """
 
     _context: ssl.SSLContext
-    _issuer_added: bool
-    _issuer_attempts: int
     _issuer_lock: asyncio.Lock
+    _last_attempt: _Attempt | None
     _roots: list[bytes]
 
     def __init__(self, context: ssl.SSLContext) -> None:
         """Initialize the connector with an SSL context that nothing else uses."""
         super().__init__(ssl=context)  # pyright: ignore[reportUnknownMemberType]
         self._context = context
-        self._issuer_added = False
-        self._issuer_attempts = 0
         self._issuer_lock = asyncio.Lock()
+        self._last_attempt = None
         self._roots = context.get_ca_certs(binary_form=True)
 
     @override
     async def connect(self, req: ClientRequest, traces: list[Trace], timeout: ClientTimeout) -> Connection:
         """Connect, and try once more with the intermediate if the server didn't send it."""
-        seen = self._issuer_attempts
+        seen = self._last_attempt
         try:
             return await super().connect(req, traces, timeout)
         except aiohttp.ClientConnectorCertificateError as err:
@@ -78,17 +84,17 @@ class IssuerFetchingConnector(aiohttp.TCPConnector):
                 raise
         return await super().connect(req, traces, timeout)
 
-    async def _add_issuer(self, seen: int, host: str, port: int) -> bool:
+    async def _add_issuer(self, seen: _Attempt | None, host: str, port: int) -> bool:
         """Add the server's intermediate and return whether that worked.
 
-        Requests waiting for the same attempt share its outcome: `seen` is the number
-        of attempts that were finished when the request started.
+        Requests waiting for the same attempt share its outcome: `seen` is the last
+        attempt that was finished when the request started.
         """
         async with self._issuer_lock:
-            if self._issuer_attempts == seen:
-                self._issuer_added = await self._try_to_add_issuer(host, port)
-                self._issuer_attempts += 1
-            return self._issuer_added
+            attempt = self._last_attempt
+            if attempt is None or attempt is seen:
+                attempt = self._last_attempt = _Attempt(await self._try_to_add_issuer(host, port))
+            return attempt.succeeded
 
     async def _try_to_add_issuer(self, host: str, port: int) -> bool:
         """Download, verify and add the server's intermediate. Return False if any of it fails."""
