@@ -20,6 +20,7 @@ from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
 from homeassistant.core import HomeAssistant
 
 from .api import NetzNoeApi, NetzNoeApiError, NetzNoeAuthError, NetzNoeMaintenanceError
+from .connector import async_create_connector
 from .const import CONF_METER_ID, CONF_STATISTIC_ID, DOMAIN
 from .statistics import statistic_id_for
 
@@ -35,10 +36,11 @@ STEP_USER_DATA_SCHEMA = vol.Schema(
 )
 
 
-async def validate_input(_hass: HomeAssistant, data: dict[str, str]) -> dict[str, str]:
+async def validate_input(hass: HomeAssistant, data: dict[str, str]) -> dict[str, str]:
     """Validate the user input by attempting to log in."""
     jar = aiohttp.CookieJar(unsafe=True)
-    async with aiohttp.ClientSession(cookie_jar=jar) as session:
+    connector = await async_create_connector(hass)
+    async with aiohttp.ClientSession(connector=connector, cookie_jar=jar) as session:
         api = NetzNoeApi(session, data[CONF_USERNAME], data[CONF_PASSWORD])
         await api.authenticate()
         _ = await api.logout()
