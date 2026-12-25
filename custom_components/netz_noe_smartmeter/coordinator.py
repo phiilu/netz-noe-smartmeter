@@ -311,9 +311,9 @@ class NetzNoeCoordinator(DataUpdateCoordinator[NetzNoeData]):
                 await async_import_energy_community_statistics(
                     self.hass, self.meter_id, self._energy_community_day, self._fetch_energy_community_day
                 )
-            except _POLL_FATAL_ERRORS:
+            except NetzNoeAuthError:
                 raise
-            except NetzNoeApiError as err:
+            except NetzNoeApiError as err:  # also a rate limit: the poll has its data, the next one goes on
                 _LOGGER.warning("Energy community statistics are incomplete until the next poll: %s", err)
             except Exception:
                 _LOGGER.exception("Failed to import energy community statistics")
