@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, cast, override
 
 import aiohttp
 from cryptography import x509
+from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.serialization import Encoding
 from cryptography.x509.oid import AuthorityInformationAccessOID
 from cryptography.x509.verification import PolicyBuilder, Store
@@ -109,11 +110,18 @@ class IssuerFetchingConnector(aiohttp.TCPConnector):
         Neither certificate came over a verified connection, and the context trusts
         whatever is added to it. A valid chain alone isn't enough: it has to be
         valid because of `issuer`, not because of an intermediate added earlier.
+
+        The signatures are checked on their own first. Verifying the chain can block
+        the event loop for a noticeable time if the certificates are made for it (a
+        thread wouldn't help, cryptography holds the GIL), so forged ones don't get there.
         """
         # Only the matching root is parsed, some of the others violate RFC 5280 and cryptography will reject them
         name = issuer.issuer.public_bytes()
-        roots = Store([x509.load_der_x509_certificate(root) for root in self._roots if name in root])
-        chain = PolicyBuilder().store(roots).build_server_verifier(x509.DNSName(host)).verify(leaf, [issuer])
+        candidates = [x509.load_der_x509_certificate(root) for root in self._roots if name in root]
+        roots = [root for root in candidates if _is_signed_by(issuer, root)]
+        if not roots or not _is_signed_by(leaf, issuer):
+            raise ValueError("Downloaded certificate does not link the server's certificate to a trusted root")
+        chain = PolicyBuilder().store(Store(roots)).build_server_verifier(x509.DNSName(host)).verify(leaf, [issuer])
         if issuer not in chain[1:]:
             raise ValueError("Downloaded certificate is not part of the server's chain")
 
@@ -167,6 +175,15 @@ async def _fetch_server_certificate(host: str, port: int) -> x509.Certificate:
         return x509.load_der_x509_certificate(tls.getpeercert(binary_form=True) or b"")
     finally:
         writer.transport.abort()
+
+
+def _is_signed_by(certificate: x509.Certificate, issuer: x509.Certificate) -> bool:
+    """Return whether `issuer` signed `certificate`. Says nothing about whether either is valid."""
+    try:
+        certificate.verify_directly_issued_by(issuer)
+    except (InvalidSignature, TypeError, ValueError):
+        return False
+    return True
 
 
 def _issuer_url(leaf: x509.Certificate) -> URL:

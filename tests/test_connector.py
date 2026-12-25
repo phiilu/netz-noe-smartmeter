@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import socket
 import ssl
 from collections.abc import AsyncGenerator, Callable, Generator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import cycle
 from pathlib import Path
 from threading import Event, Thread
 from typing import ClassVar, cast, override
+from unittest.mock import Mock
 
 import aiohttp
 import pytest
@@ -56,9 +59,16 @@ class Signed:
         return self.cert.public_bytes(Encoding.DER)
 
 
-def _sign(name: str, issuer: Signed | None = None, *, ca: bool = True, issuer_url: str | None = None) -> Signed:
+def _sign(
+    name: str,
+    issuer: Signed | None = None,
+    *,
+    ca: bool = True,
+    issuer_url: str | None = None,
+    key: ec.EllipticCurvePrivateKey | None = None,
+) -> Signed:
     """Create a certificate signed by `issuer`, self-signed without one."""
-    key = ec.generate_private_key(ec.SECP256R1())
+    key = key or ec.generate_private_key(ec.SECP256R1())
     signing_key = issuer.key if issuer else key
     subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, name)])
     now = datetime.now(UTC)
@@ -91,10 +101,14 @@ def _sign(name: str, issuer: Signed | None = None, *, ca: bool = True, issuer_ur
     if not ca:
         builder = builder.add_extension(x509.SubjectAlternativeName([x509.DNSName(name)]), critical=False)
     if issuer_url:
-        access = x509.AccessDescription(
-            AuthorityInformationAccessOID.CA_ISSUERS, x509.UniformResourceIdentifier(issuer_url)
-        )
-        builder = builder.add_extension(x509.AuthorityInformationAccess([access]), critical=False)
+        access = [
+            x509.AccessDescription(method, x509.UniformResourceIdentifier(url))
+            for method, url in (
+                (AuthorityInformationAccessOID.OCSP, "http://ocsp.invalid/"),
+                (AuthorityInformationAccessOID.CA_ISSUERS, issuer_url),
+            )
+        ]
+        builder = builder.add_extension(x509.AuthorityInformationAccess(access), critical=False)
     return Signed(builder.sign(signing_key, hashes.SHA256()), key)
 
 
@@ -162,8 +176,35 @@ def issuer_site(local_issuer: None) -> Generator[LocalServer]:
         yield server
 
 
+def _url(portal: LocalServer) -> str:
+    return f"https://{HOST}:{portal.server_port}/"
+
+
 def _issuer_url(site: LocalServer) -> str:
     return f"http://127.0.0.1:{site.server_port}/issuer.crt"
+
+
+def _portal(tmp_path: Path, *leaves: Signed) -> LocalServer:
+    """Return a TLS server that sends only its certificate, one of `leaves` per connection in turn."""
+    contexts: list[ssl.SSLContext] = []
+    for leaf in leaves:
+        pem = tmp_path / "portal.pem"
+        key = leaf.key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption())
+        _ = pem.write_bytes(key + leaf.cert.public_bytes(Encoding.PEM))
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(pem)
+        contexts.append(context)
+    turns = cycle(contexts)
+
+    def next_certificate(
+        connection: ssl.SSLSocket | ssl.SSLObject, _name: str | None, _context: ssl.SSLContext
+    ) -> None:
+        connection.context = next(turns)
+
+    contexts[0].sni_callback = next_certificate
+    server = LocalServer()
+    server.socket = contexts[0].wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
+    return server
 
 
 @pytest.fixture
@@ -172,15 +213,7 @@ def start_portal(tmp_path: Path) -> Generator[Callable[[Signed], str]]:
     with ExitStack() as stack:
 
         def start(leaf: Signed) -> str:
-            pem = tmp_path / "portal.pem"
-            key = leaf.key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption())
-            _ = pem.write_bytes(key + leaf.cert.public_bytes(Encoding.PEM))
-            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-            context.load_cert_chain(pem)
-            server = LocalServer()
-            server.socket = context.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
-            _ = stack.enter_context(_running(server))
-            return f"https://{HOST}:{server.server_port}/"
+            return _url(stack.enter_context(_running(_portal(tmp_path, leaf))))
 
         yield start
 
@@ -255,6 +288,81 @@ async def test_untrusted_issuer_is_rejected_after_a_recovery(
     evil_url = start_portal(_sign(HOST, attacker, ca=False))
     with pytest.raises(aiohttp.ClientConnectorCertificateError):
         _ = await _get(session, evil_url)
+
+
+async def test_ca_below_an_added_intermediate_is_rejected(
+    session: aiohttp.ClientSession, root: Signed, issuer_site: LocalServer, start_portal: Callable[[Signed], str]
+) -> None:
+    """Only the roots trusted from the start count, even for a CA the added intermediate really signed."""
+    intermediate = _sign("Intermediate", root)
+    issuer_site.body = intermediate.der
+    url = start_portal(_sign(HOST, intermediate, ca=False, issuer_url=_issuer_url(issuer_site)))
+    assert await _get(session, url) == "ok"
+
+    below = _sign("Below", intermediate)
+    issuer_site.body = below.der
+    url = start_portal(_sign(HOST, below, ca=False, issuer_url=_issuer_url(issuer_site)))
+    with pytest.raises(aiohttp.ClientConnectorCertificateError):
+        _ = await _get(session, url)
+    assert issuer_site.requests == 2
+
+
+async def test_second_connection_is_verified(
+    session: aiohttp.ClientSession, root: Signed, issuer_site: LocalServer, tmp_path: Path
+) -> None:
+    """A successful download doesn't let an attacker take over the connection that follows."""
+    intermediate = _sign("Intermediate", root)
+    issuer_site.body = intermediate.der
+    real = _sign(HOST, intermediate, ca=False, issuer_url=_issuer_url(issuer_site))
+    attacker = _sign(HOST, _sign("Attacker"), ca=False)
+
+    portal = _portal(tmp_path, attacker, real, attacker)
+    with _running(portal), pytest.raises(aiohttp.ClientConnectorCertificateError):
+        _ = await _get(session, _url(portal))
+    assert cast(IssuerFetchingConnector, session.connector)._issuer_added
+    assert portal.requests == 0
+
+
+async def test_nothing_is_sent_without_verification(
+    session: aiohttp.ClientSession, issuer_site: LocalServer, tmp_path: Path
+) -> None:
+    """A server that can't be verified gets no request, so no password and no cookie."""
+    attacker = _sign("Attacker")
+    issuer_site.body = attacker.der
+    leaf = _sign(HOST, attacker, ca=False, issuer_url=_issuer_url(issuer_site))
+
+    portal = _portal(tmp_path, leaf)
+    with _running(portal), pytest.raises(aiohttp.ClientConnectorCertificateError):
+        _ = await _get(session, _url(portal))
+    assert issuer_site.requests == 1
+    assert portal.requests == 0
+
+
+@pytest.mark.parametrize("forged", ["issuer", "server certificate"])
+def test_forged_certificates_skip_the_chain_verification(
+    root: Signed, monkeypatch: pytest.MonkeyPatch, forged: str
+) -> None:
+    """Verifying a chain made to be slow would block the event loop, so a wrong signature ends it before."""
+    connector = Mock(_roots=[root.der])
+    policy_builder = Mock()
+    monkeypatch.setattr(connector_module, "PolicyBuilder", policy_builder)
+    issuer = _sign("Intermediate", _sign("Trusted Root") if forged == "issuer" else root)
+    leaf = _sign(HOST, _sign("Intermediate") if forged == "server certificate" else issuer, ca=False)
+
+    with pytest.raises(ValueError, match="trusted root"):
+        IssuerFetchingConnector._verify_issuer(connector, leaf.cert, issuer.cert, HOST)
+    policy_builder.assert_not_called()
+
+
+async def test_issuer_outside_the_chain_is_rejected(root: Signed) -> None:
+    """A chain that is valid without the download, here another certificate for the root's key, doesn't vouch for it."""
+    downloaded = _sign("Trusted Root", root, key=root.key)
+    leaf = _sign(HOST, root, ca=False)
+    connector = IssuerFetchingConnector(ssl.create_default_context(cadata=root.der))
+
+    with pytest.raises(ValueError, match="not part of"):
+        connector._verify_issuer(leaf.cert, downloaded.cert, HOST)
+    await connector.close()
 
 
 async def test_unrelated_issuer_is_rejected(
@@ -423,6 +531,50 @@ async def test_issuer_url_cannot_reach_the_local_network(
     with pytest.raises(aiohttp.ClientConnectorCertificateError):
         _ = await _get(session, url)
     assert issuer_site.requests == 0
+
+
+async def test_issuer_is_downloaded_from_the_checked_address(
+    session: aiohttp.ClientSession,
+    root: Signed,
+    issuer_site: LocalServer,
+    start_portal: Callable[[Signed], str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The name is looked up once, a second answer could be a local address."""
+    lookups: list[object] = []
+    getaddrinfo = socket.getaddrinfo
+
+    def lookup(host: str | None, *args: int, **kwargs: int) -> object:
+        if host == "issuer.example":
+            lookups.append(host)
+            host = "127.0.0.1"
+        return getaddrinfo(host, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", lookup)
+    intermediate = _sign("Intermediate", root)
+    issuer_site.body = intermediate.der
+    issuer_url = f"http://issuer.example:{issuer_site.server_port}/issuer.crt"
+    url = start_portal(_sign(HOST, intermediate, ca=False, issuer_url=issuer_url))
+
+    assert await _get(session, url) == "ok"
+    assert issuer_site.last_request == ("/issuer.crt", f"issuer.example:{issuer_site.server_port}")
+    assert len(lookups) == 1
+
+
+async def test_issuer_url_cannot_inject_headers(
+    session: aiohttp.ClientSession, root: Signed, issuer_site: LocalServer, start_portal: Callable[[Signed], str]
+) -> None:
+    """Encoded line breaks in the URL stay encoded in the request."""
+    intermediate = _sign("Intermediate", root)
+    issuer_site.body = intermediate.der
+    issuer_url = _issuer_url(issuer_site) + "%0D%0AX-Injected:1"
+    url = start_portal(_sign(HOST, intermediate, ca=False, issuer_url=issuer_url))
+
+    assert await _get(session, url) == "ok"
+    assert issuer_site.last_request == (
+        "/issuer.crt%0D%0AX-Injected:1",
+        f"127.0.0.1:{issuer_site.server_port}",
+    )
 
 
 @pytest.mark.parametrize(
