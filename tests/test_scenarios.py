@@ -274,11 +274,11 @@ async def test_sensors_are_back_two_hours_after_maintenance(sim: Simulation, por
     """Test the pause during maintenance stays short enough for the sensors to come back soon."""
     await sim.start("2026-11-20 10:00")
     portal.fail("day", NetzNoeMaintenanceError("Portal is under maintenance"))
-    await sim.run_until("2026-11-21 16:00", MINUTE)
+    await sim.run_until("2026-11-21 12:30", MINUTE)
     assert sim.state("daily_consumption") == "unavailable"
 
-    portal.recover("day")
-    await sim.run_until("2026-11-21 18:01", MINUTE)
+    portal.recover("day")  # half an hour after the poll at 12:00
+    await sim.run_until("2026-11-21 14:01", MINUTE)
 
     assert sim.state("daily_consumption") == "9.6"
 
