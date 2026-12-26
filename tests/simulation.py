@@ -59,11 +59,11 @@ class Simulation:
         _ = async_track_state_change_event(self.hass, self._entity_ids(), self._record)
         self._record_all()
 
-    async def run_until(self, at: str) -> None:
-        """Let time pass until a local time, firing every poll on the way."""
+    async def run_until(self, at: str, step: timedelta = STEP) -> None:
+        """Let time pass until a local time, firing every poll on the way, at the next step after it is due."""
         target = self._local(at)
         while (now := dt_util.now()) < target:
-            self.freezer.move_to(min(now + STEP, target))
+            self.freezer.move_to(min(now + step, target))
             async_fire_time_changed(self.hass)
             await self._settle()
 
