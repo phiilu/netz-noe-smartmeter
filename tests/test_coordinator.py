@@ -809,8 +809,8 @@ async def test_update_data_rate_limit_raises_update_failed(
 @pytest.mark.parametrize(
     ("error", "minutes"),
     [
-        (NetzNoeRateLimitError("429 Too Many Requests"), [5, 10, 20, 40, 80, 160, 320, None, None]),
-        (NetzNoeMaintenanceError("Portal is under maintenance"), [30, 60, 120, 240, None, None]),
+        (NetzNoeRateLimitError("429 Too Many Requests"), [5, 10, 20, 40, 80, 160, 320, 360, 360]),
+        (NetzNoeMaintenanceError("Portal is under maintenance"), [30, 60, 120, 120, 120]),
         (NetzNoeApiError("server error"), [30, None, None]),
     ],
     ids=["rate_limit", "maintenance", "no_data"],
@@ -818,7 +818,7 @@ async def test_update_data_rate_limit_raises_update_failed(
 async def test_failed_polls_in_a_row_wait_longer(
     hass: HomeAssistant, error: NetzNoeApiError, minutes: list[int | None]
 ) -> None:
-    """Test the pause grows up to the regular interval (None), and starts over after a poll with data."""
+    """Test the pause grows up to its limit, None being the regular interval, and starts over after a poll with data."""
     api = _mock_api()
     working = (api.get_day, api.get_week, api.get_year)
     failing = (AsyncMock(side_effect=error),) * 3

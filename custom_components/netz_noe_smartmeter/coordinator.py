@@ -45,9 +45,12 @@ from .statistics import (
 
 _LOGGER = logging.getLogger(__name__)
 
-# How long the poll after a failed one waits, in seconds. Maintenance and rate limits double it with every failed poll.
+# How long the poll after a failed one waits, in seconds. Maintenance and rate limits double it with every failed
+# poll: maintenance up to 2 hours, so that the sensors are back soon after it, rate limits up to the regular interval.
+MAINTENANCE_MAX_PAUSE_SECONDS = 7200
 MAINTENANCE_PAUSE_SECONDS = 1800
 NO_DATA_PAUSE_SECONDS = 1800
+RATE_LIMIT_MAX_PAUSE_SECONDS = DEFAULT_SCAN_INTERVAL_HOURS * 3600
 RATE_LIMIT_PAUSE_SECONDS = 300
 
 # Days the portal returns in one Raw request at least, and so the furthest a poll catches up
@@ -244,23 +247,22 @@ class NetzNoeCoordinator(DataUpdateCoordinator[NetzNoeData]):
         except NetzNoeAuthError as err:
             raise ConfigEntryAuthFailed("Authentication failed. Check credentials.") from err
         except NetzNoeMaintenanceError as err:
-            raise UpdateFailed(str(err), retry_after=self._growing_pause(MAINTENANCE_PAUSE_SECONDS)) from err
+            raise UpdateFailed(
+                str(err), retry_after=self._growing_pause(MAINTENANCE_PAUSE_SECONDS, MAINTENANCE_MAX_PAUSE_SECONDS)
+            ) from err
         except NetzNoeRateLimitError as err:
             raise UpdateFailed(
-                "API rate limit exceeded", retry_after=self._growing_pause(RATE_LIMIT_PAUSE_SECONDS)
+                "API rate limit exceeded",
+                retry_after=self._growing_pause(RATE_LIMIT_PAUSE_SECONDS, RATE_LIMIT_MAX_PAUSE_SECONDS),
             ) from err
         except NetzNoeApiError as err:
             raise UpdateFailed(f"Error communicating with API: {err}") from err
         self._failed_polls = 0
         return data
 
-    def _growing_pause(self, first: int) -> int | None:
-        """Return the pause after a failed poll: first, doubled by each one before it, up to the regular interval.
-
-        None is the regular interval.
-        """
-        pause = first << (self._failed_polls - 1)
-        return pause if pause < DEFAULT_SCAN_INTERVAL_HOURS * 3600 else None
+    def _growing_pause(self, first: int, longest: int) -> int:
+        """Return the pause after a failed poll: first, doubled by each failed one before it, up to longest."""
+        return min(first << (self._failed_polls - 1), longest)
 
     async def _fetch_all_data(self) -> NetzNoeData:
         """Fetch all data from the API in parallel.
