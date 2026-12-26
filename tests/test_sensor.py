@@ -26,6 +26,7 @@ from custom_components.netz_noe_smartmeter.sensor import (
     NetzNoeYearlyConsumptionSensor,
     _restored_peak,
 )
+from custom_components.netz_noe_smartmeter.statistics import BackfillState
 
 
 def _make_sensor[SensorT: NetzNoeSensorBase](sensor_cls: type[SensorT], data: NetzNoeData | None) -> SensorT:
@@ -312,7 +313,7 @@ class TestBackfillStatusSensor:
         """Test sensor shows progress while running."""
         coord = MagicMock()
         coord.backfill_progress = BackfillProgress(
-            state="running",
+            state=BackfillState.RUNNING,
             current_chunk=5,
             total_chunks=38,
             records_processed=14400,
@@ -331,7 +332,7 @@ class TestBackfillStatusSensor:
         """Test sensor shows progress while writing."""
         coord = MagicMock()
         coord.backfill_progress = BackfillProgress(
-            state="writing",
+            state=BackfillState.WRITING,
             current_chunk=38,
             total_chunks=38,
             records_processed=99996,
@@ -350,7 +351,7 @@ class TestBackfillStatusSensor:
         """Test sensor shows result after completion."""
         coord = MagicMock()
         coord.backfill_progress = BackfillProgress(
-            state="completed",
+            state=BackfillState.COMPLETED,
             result_summary="24223 entries, 8379.623 kWh",
         )
         sensor = NetzNoeBackfillStatusSensor(coord, "meter123")
@@ -362,7 +363,7 @@ class TestBackfillStatusSensor:
         """Test sensor shows failure."""
         coord = MagicMock()
         coord.backfill_progress = BackfillProgress(
-            state="failed",
+            state=BackfillState.FAILED,
             result_summary="No raw data returned",
         )
         sensor = NetzNoeBackfillStatusSensor(coord, "meter123")

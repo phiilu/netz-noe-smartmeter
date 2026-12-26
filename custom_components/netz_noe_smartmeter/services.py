@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+import asyncio
+from collections.abc import Callable, Coroutine
+from dataclasses import replace
 from datetime import date, timedelta
 from enum import StrEnum
 from typing import TYPE_CHECKING, Final, NotRequired, TypedDict, cast
@@ -23,11 +25,12 @@ from homeassistant.util import dt as dt_util
 
 from .api import NetzNoeApiError
 from .const import DOMAIN
-from .coordinator import NetzNoeConfigEntry, NetzNoeCoordinator
+from .coordinator import BackfillProgress, NetzNoeConfigEntry
 from .demand import PeakPeriod, demand_from_raw, period_bounds, period_peaks
 from .sensor import SIGNAL_BACKFILL_PROGRESS
 from .statistics import (
     BackfillResult,
+    BackfillState,
     EnergyCommunityBackfillResult,
     async_backfill_demand_statistics,
     async_backfill_energy_community_statistics,
@@ -82,59 +85,53 @@ def async_setup_services(hass: HomeAssistant) -> None:
         """Handle the backfill_statistics service call."""
         call_data = cast(_BackfillCall, cast(object, call.data))
         statistic = _backfill_statistic(call_data)
-        coord: NetzNoeCoordinator = _get_loaded_entry(hass, call_data.get(ATTR_CONFIG_ENTRY_ID)).runtime_data
+        entry = _get_loaded_entry(hass, call_data.get(ATTR_CONFIG_ENTRY_ID))
+        coord = entry.runtime_data
+        if coord.backfill_progress.active:
+            raise ServiceValidationError("A backfill of this meter is already running")
 
-        def on_progress(state: str, chunk: int, total: int, records: int, date_range: str) -> None:
-            """Update backfill progress on coordinator and notify sensor."""
-            coord.backfill_progress.state = state
-            coord.backfill_progress.current_chunk = chunk
-            coord.backfill_progress.total_chunks = total
-            coord.backfill_progress.records_processed = records
-            coord.backfill_progress.current_date_range = date_range if date_range else None
+        def report(progress: BackfillProgress) -> None:
+            """Show the progress on the sensor."""
+            coord.backfill_progress = progress
             async_dispatcher_send(hass, SIGNAL_BACKFILL_PROGRESS)
 
-        coord.backfill_progress.state = "running"
-        coord.backfill_progress.current_chunk = 0
-        coord.backfill_progress.total_chunks = None
-        coord.backfill_progress.records_processed = 0
-        coord.backfill_progress.current_date_range = None
-        coord.backfill_progress.result_summary = None
-        async_dispatcher_send(hass, SIGNAL_BACKFILL_PROGRESS)
+        def on_progress(state: BackfillState, chunk: int, total: int, records: int, date_range: str) -> None:
+            report(BackfillProgress(state, chunk, total, records, date_range))
 
-        result: BackfillResult | EnergyCommunityBackfillResult
-        try:
-            result = await _backfill(statistic)(
+        def finish(state: BackfillState, summary: str) -> None:
+            report(replace(coord.backfill_progress, state=state, result_summary=summary))
+
+        report(BackfillProgress(BackfillState.RUNNING))
+        # A task of the entry, so that it ends with the entry and its portal session
+        backfill = entry.async_create_background_task(
+            hass,
+            _backfill(statistic)(
                 hass,
                 coord.api,
                 coord.meter_id,
                 start_year=call_data.get(ATTR_START_YEAR),
                 progress_callback=on_progress,
-            )
+            ),
+            f"{DOMAIN} backfill",
+        )
+        result: BackfillResult | EnergyCommunityBackfillResult
+        try:
+            result = await backfill
         except NetzNoeApiError as err:
             result = BackfillResult(error=str(err))
+        except asyncio.CancelledError:
+            finish(BackfillState.FAILED, "Stopped before it was done")
+            if (caller := asyncio.current_task()) is not None and caller.cancelling():
+                raise
+            raise HomeAssistantError("The backfill was stopped, because the meter was unloaded") from None
         except Exception:
-            coord.backfill_progress.state = "failed"
-            coord.backfill_progress.result_summary = "Unexpected error during backfill"
-            async_dispatcher_send(hass, SIGNAL_BACKFILL_PROGRESS)
+            finish(BackfillState.FAILED, "Unexpected error during backfill")
             raise
 
         if "error" in result:
-            coord.backfill_progress.state = "failed"
-            coord.backfill_progress.result_summary = result["error"]
-            async_dispatcher_send(hass, SIGNAL_BACKFILL_PROGRESS)
+            finish(BackfillState.FAILED, result["error"])
             raise HomeAssistantError(result["error"])
-
-        total_entries = result.get("total_entries", 0)
-        coord.backfill_progress.state = "completed"
-        if "self_coverage_kwh" in result:
-            coord.backfill_progress.result_summary = (
-                f"{total_entries} entries, {result['self_coverage_kwh']} kWh energy community share"
-            )
-        elif "total_kwh" in result:
-            coord.backfill_progress.result_summary = f"{total_entries} entries, {result['total_kwh']} kWh"
-        else:
-            coord.backfill_progress.result_summary = f"{total_entries} entries"
-        async_dispatcher_send(hass, SIGNAL_BACKFILL_PROGRESS)
+        finish(BackfillState.COMPLETED, _summary(result))
 
         return cast(ServiceResponse, cast(object, result))
 
@@ -200,6 +197,16 @@ def async_setup_services(hass: HomeAssistant) -> None:
     )
 
 
+def _summary(result: BackfillResult | EnergyCommunityBackfillResult) -> str:
+    """Return a finished backfill's result for the Backfill status sensor."""
+    entries = f"{result.get('total_entries', 0)} entries"
+    if "self_coverage_kwh" in result:
+        return f"{entries}, {result['self_coverage_kwh']} kWh energy community share"
+    if "total_kwh" in result:
+        return f"{entries}, {result['total_kwh']} kWh"
+    return entries
+
+
 def _backfill_statistic(call_data: _BackfillCall) -> BackfillStatistic:
     """Return which statistic a backfill call fills; energy_community is the older way to ask for that one."""
     statistic = call_data.get(ATTR_STATISTIC)
@@ -210,9 +217,13 @@ def _backfill_statistic(call_data: _BackfillCall) -> BackfillStatistic:
     return statistic or BackfillStatistic.CONSUMPTION
 
 
-def _backfill(statistic: BackfillStatistic) -> Callable[..., Awaitable[BackfillResult | EnergyCommunityBackfillResult]]:
+def _backfill(
+    statistic: BackfillStatistic,
+) -> Callable[..., Coroutine[object, object, BackfillResult | EnergyCommunityBackfillResult]]:
     """Return the backfill that fills a statistic."""
-    backfills: dict[BackfillStatistic, Callable[..., Awaitable[BackfillResult | EnergyCommunityBackfillResult]]] = {
+    backfills: dict[
+        BackfillStatistic, Callable[..., Coroutine[object, object, BackfillResult | EnergyCommunityBackfillResult]]
+    ] = {
         BackfillStatistic.CONSUMPTION: async_backfill_statistics,
         BackfillStatistic.DEMAND: async_backfill_demand_statistics,
         BackfillStatistic.ENERGY_COMMUNITY: async_backfill_energy_community_statistics,

@@ -261,14 +261,15 @@ class NetzNoeApi:
         """
         async with self._login_lock:
             if self._login_attempts == seen:
-                self._login_attempts += 1
-                self._login_error = None
+                error = None
                 try:
                     await self.authenticate()
                 except NetzNoeApiError as err:
-                    self._login_error = err
-                    raise
-            elif self._login_error is not None:
+                    error = err
+                # Only now, because a cancelled login has no outcome: the next request tries it itself
+                self._login_attempts += 1
+                self._login_error = error
+            if self._login_error is not None:
                 raise self._login_error
 
     async def _get(self, endpoint: str, params: dict[str, str]) -> object:

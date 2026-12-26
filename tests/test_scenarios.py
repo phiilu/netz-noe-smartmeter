@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 from datetime import date
 from typing import cast
 from unittest.mock import patch
@@ -11,7 +14,8 @@ from homeassistant.components.sensor import ATTR_STATE_CLASS
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.util import dt as dt_util
 
-from custom_components.netz_noe_smartmeter.api import NetzNoeAuthError
+from custom_components.netz_noe_smartmeter.api import NetzNoeAuthError, RawRecord
+from custom_components.netz_noe_smartmeter.const import DOMAIN
 from custom_components.netz_noe_smartmeter.statistics import async_import_raw_statistics
 
 from .common import run_while_statistics_are_written
@@ -561,6 +565,96 @@ async def test_backfill_picks_the_statistic(
         _ = await sim.call("backfill_statistics", data)
 
     assert (consumption.await_count, energy_community.await_count) == (consumption_calls, energy_community_calls)
+
+
+@asynccontextmanager
+async def _backfill_waiting_for_the_portal(
+    sim: Simulation, portal: FakePortal
+) -> AsyncGenerator[tuple[asyncio.Task[object], asyncio.Event]]:
+    """Start a consumption backfill whose first Raw request gets its answer once the event is set."""
+    requested, answer = asyncio.Event(), asyncio.Event()
+    get_raw = portal.get_raw
+
+    async def slow_get_raw(meter_id: str, start: date, end: date, *, record_shape: bool = True) -> list[RawRecord]:
+        requested.set()
+        _ = await answer.wait()
+        return await get_raw(meter_id, start, end, record_shape=record_shape)
+
+    with patch.object(portal, "get_raw", slow_get_raw):
+        backfill = sim.hass.async_create_task(
+            sim.hass.services.async_call(DOMAIN, "backfill_statistics", {"start_year": 2026}, blocking=True)
+        )
+        _ = await requested.wait()
+        assert sim.state("backfill_status") == "running"
+        yield backfill, answer
+
+
+async def test_cancelled_backfill_is_failed(sim: Simulation, portal: FakePortal) -> None:
+    """Test the status doesn't stay on running when the script that called the backfill is stopped."""
+    await sim.start("2026-11-20 10:00")
+
+    async with _backfill_waiting_for_the_portal(sim, portal) as (backfill, _):
+        _ = backfill.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            _ = await backfill
+
+    assert sim.state("backfill_status") == "failed"
+    _ = await sim.call("backfill_statistics", {"start_year": 2026})
+    assert sim.state("backfill_status") == "completed"
+
+
+async def test_one_backfill_per_meter_at_a_time(sim: Simulation, portal: FakePortal) -> None:
+    """Test a second backfill is refused and leaves the status of the running one alone."""
+    await sim.start("2026-11-20 10:00")
+
+    async with _backfill_waiting_for_the_portal(sim, portal) as (backfill, answer):
+        with pytest.raises(ServiceValidationError, match="already running"):
+            _ = await sim.hass.services.async_call(
+                DOMAIN, "backfill_statistics", {"statistic": "demand"}, blocking=True
+            )
+        assert sim.state("backfill_status") == "running"
+        answer.set()
+        _ = await backfill
+
+    assert sim.state("backfill_status") == "completed"
+
+
+async def test_reload_stops_the_backfill(sim: Simulation, portal: FakePortal) -> None:
+    """Test a backfill ends with its entry, so that the new status is right about nothing running."""
+    await sim.start("2026-11-20 10:00")
+
+    async with _backfill_waiting_for_the_portal(sim, portal) as (backfill, answer):
+        assert await sim.hass.config_entries.async_unload(sim.entry.entry_id)
+        with pytest.raises(HomeAssistantError, match="stopped"):
+            _ = await backfill
+        answer.set()
+
+    assert await sim.hass.config_entries.async_setup(sim.entry.entry_id)
+    await sim.hass.async_block_till_done(wait_background_tasks=True)
+    assert sim.state("backfill_status") == "idle"
+
+
+async def test_backfill_cancelled_while_writing_keeps_the_sum(sim: Simulation, portal: FakePortal) -> None:
+    """Test a poll still waits for the new running sum when the backfill is cancelled while the recorder writes it."""
+    await sim.start("2026-11-20 10:00")
+    portal.set_energy("2026-11-15 00:00", 0.5)
+
+    async def cancel_and_poll() -> None:
+        _ = backfill.cancel()
+        sim.freezer.move_to(sim._local("2026-11-21 12:00"))
+        records = await portal.get_raw(sim.meter_id, date(2026, 11, 1), date(2026, 11, 21))
+        await async_import_raw_statistics(sim.hass, sim.meter_id, records)
+
+    with run_while_statistics_are_written(sim.hass, cancel_and_poll):
+        backfill = sim.hass.async_create_task(
+            sim.hass.services.async_call(DOMAIN, "backfill_statistics", {"start_year": 2026}, blocking=True)
+        )
+        with pytest.raises(asyncio.CancelledError):
+            _ = await backfill
+        await sim.hass.async_block_till_done()
+
+    days = await sim.statistics(CONSUMPTION, "day", "2026-11-01 00:00", "2026-12-01 00:00", {"change"})
+    assert [row["change"] for row in days] == pytest.approx([9.6] * 14 + [10.0] + [9.6] * 5)
 
 
 async def test_backfill_rejects_two_statistics(sim: Simulation) -> None:
