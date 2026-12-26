@@ -45,6 +45,14 @@ from .statistics import (
 
 _LOGGER = logging.getLogger(__name__)
 
+# How long the poll after a failed one waits, in seconds. During maintenance and rate limits it grows: maintenance up to
+# 2 hours, so that the sensors are back soon after it, rate limits up to the regular interval.
+MAINTENANCE_MAX_PAUSE_SECONDS = 7200
+MAINTENANCE_PAUSE_SECONDS = 1800
+NO_DATA_PAUSE_SECONDS = 1800
+RATE_LIMIT_MAX_PAUSE_SECONDS = DEFAULT_SCAN_INTERVAL_HOURS * 3600
+RATE_LIMIT_PAUSE_SECONDS = 300
+
 # Days the portal returns in one Raw request at least, and so the furthest a poll catches up
 RAW_MAX_DAYS = 92
 
@@ -187,6 +195,7 @@ class NetzNoeCoordinator(DataUpdateCoordinator[NetzNoeData]):
     api: NetzNoeApi
     session: aiohttp.ClientSession
     meter_id: str
+    _failing_since: datetime | None
     _first_refresh: bool
     _energy_community_day: EnergyCommunityDay | None
     _month_peak: Peak | None
@@ -212,6 +221,7 @@ class NetzNoeCoordinator(DataUpdateCoordinator[NetzNoeData]):
         self.session = session
         config_data = cast(NetzNoeConfigData, cast(object, config_entry.data))
         self.meter_id = config_data[CONF_METER_ID]
+        self._failing_since = None
         self._first_refresh = True
         self._energy_community_day = None
         self._month_peak = None
@@ -230,18 +240,41 @@ class NetzNoeCoordinator(DataUpdateCoordinator[NetzNoeData]):
 
     @override
     async def _async_update_data(self) -> NetzNoeData:
-        """Fetch data from the API."""
+        """Fetch data from the API, remembering since when that fails."""
         try:
-            data = await self._fetch_all_data()
+            data = await self._poll()
+        except UpdateFailed:
+            self._failing_since = self._failing_since or dt_util.utcnow()
+            raise
+        self._failing_since = None
+        return data
+
+    async def _poll(self) -> NetzNoeData:
+        """Fetch data from the API, its errors as Home Assistant expects them."""
+        try:
+            return await self._fetch_all_data()
         except NetzNoeAuthError as err:
             raise ConfigEntryAuthFailed("Authentication failed. Check credentials.") from err
         except NetzNoeMaintenanceError as err:
-            raise UpdateFailed(str(err), retry_after=1800) from err
+            raise UpdateFailed(
+                str(err), retry_after=self._growing_pause(MAINTENANCE_PAUSE_SECONDS, MAINTENANCE_MAX_PAUSE_SECONDS)
+            ) from err
         except NetzNoeRateLimitError as err:
-            raise UpdateFailed("API rate limit exceeded", retry_after=300) from err
+            raise UpdateFailed(
+                "API rate limit exceeded",
+                retry_after=self._growing_pause(RATE_LIMIT_PAUSE_SECONDS, RATE_LIMIT_MAX_PAUSE_SECONDS),
+            ) from err
         except NetzNoeApiError as err:
             raise UpdateFailed(f"Error communicating with API: {err}") from err
-        return data
+
+    def _growing_pause(self, first: int, longest: int) -> float:
+        """Return the pause after a failed poll: as long as the polls have been failing, from first up to longest.
+
+        Unlike with a count of failed polls, refreshing by hand meanwhile doesn't make it longer.
+        """
+        if self._failing_since is None:
+            return first
+        return min(max(first, (dt_util.utcnow() - self._failing_since).total_seconds()), longest)
 
     async def _fetch_all_data(self) -> NetzNoeData:
         """Fetch all data from the API in parallel.
@@ -319,7 +352,9 @@ class NetzNoeCoordinator(DataUpdateCoordinator[NetzNoeData]):
                 _LOGGER.exception("Failed to import energy community statistics")
 
         if data.daily_date is None and data.week_start is None and not years:
-            raise UpdateFailed("No consumption data", retry_after=1800 if self.last_update_success else None)
+            raise UpdateFailed(
+                "No consumption data", retry_after=NO_DATA_PAUSE_SECONDS if self._failing_since is None else None
+            )
         return data
 
     def _in_energy_community(self, data: NetzNoeData) -> bool:

@@ -806,6 +806,42 @@ async def test_update_data_rate_limit_raises_update_failed(
     assert exc_info.value.retry_after == 300
 
 
+@pytest.mark.parametrize(
+    ("error", "minutes"),
+    [
+        (NetzNoeRateLimitError("429 Too Many Requests"), [5, 5, 10, 20, 40, 80, 160, 320, 360, 360]),
+        (NetzNoeMaintenanceError("Portal is under maintenance"), [30, 30, 60, 120, 120]),
+        (NetzNoeApiError("server error"), [30, None, None]),
+    ],
+    ids=["rate_limit", "maintenance", "no_data"],
+)
+async def test_pause_grows_while_polls_fail(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory, error: NetzNoeApiError, minutes: list[int | None]
+) -> None:
+    """Test each pause is as long as polls have been failing, up to its limit, and starts over after a good poll.
+
+    None is the regular interval.
+    """
+    api = _mock_api()
+    working = (api.get_day, api.get_week, api.get_year)
+    failing = (AsyncMock(side_effect=error),) * 3
+    coord = _make_coordinator(hass, api)
+
+    async def pause() -> float | None:
+        with pytest.raises(UpdateFailed) as exc_info:
+            await coord._async_update_data()
+        freezer.tick(exc_info.value.retry_after or 6 * 3600)
+        return exc_info.value.retry_after
+
+    api.get_day, api.get_week, api.get_year = failing
+    assert [await pause() for _ in minutes] == [None if wait is None else wait * 60 for wait in minutes]
+
+    api.get_day, api.get_week, api.get_year = working
+    await coord._async_update_data()
+    api.get_day, api.get_week, api.get_year = failing
+    assert await pause() == cast(int, minutes[0]) * 60
+
+
 async def test_update_data_api_error_all_endpoints_fail(
     hass: HomeAssistant,
 ) -> None:

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, timedelta
 from typing import cast
 from unittest.mock import patch
 
@@ -11,13 +11,18 @@ from homeassistant.components.sensor import ATTR_STATE_CLASS
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.util import dt as dt_util
 
-from custom_components.netz_noe_smartmeter.api import NetzNoeAuthError
+from custom_components.netz_noe_smartmeter.api import (
+    NetzNoeAuthError,
+    NetzNoeMaintenanceError,
+    NetzNoeRateLimitError,
+)
 from custom_components.netz_noe_smartmeter.statistics import async_import_raw_statistics
 
 from .common import run_while_statistics_are_written
 from .fake_portal import FakePortal
 from .simulation import Simulation
 
+MINUTE = timedelta(minutes=1)
 SERVICES = "custom_components.netz_noe_smartmeter.services"
 
 
@@ -250,6 +255,46 @@ async def test_long_outage_is_retried_once(sim: Simulation, portal: FakePortal) 
     await sim.run_until("2026-11-12 09:00")
 
     assert len(portal.requests_to("day")) - before == 4  # 16:00, the retry, then 6 and 12 hours after it
+
+
+async def test_rate_limited_portal_is_left_alone(sim: Simulation, portal: FakePortal) -> None:
+    """Test a portal that limits requests all day is asked eleven times, not every five minutes."""
+    await sim.start("2026-11-20 10:00")
+    portal.fail("day", NetzNoeRateLimitError("API rate limit exceeded"))
+    requests = len(portal.requests)
+
+    await sim.run_until("2026-11-21 16:00", MINUTE)
+
+    assert sim.state("daily_consumption") == "unavailable"
+    # At 16:00, then after 5, 5, 10, 20, 40, 80, 160 and 320 minutes, and twice after 6 hours
+    assert len(portal.requests) - requests == 11
+
+
+async def test_sensors_are_back_two_hours_after_maintenance(sim: Simulation, portal: FakePortal) -> None:
+    """Test the pause during maintenance stays short enough for the sensors to come back soon."""
+    await sim.start("2026-11-20 10:00")
+    portal.fail("day", NetzNoeMaintenanceError("Portal is under maintenance"))
+    await sim.run_until("2026-11-21 12:30", MINUTE)
+    assert sim.state("daily_consumption") == "unavailable"
+
+    portal.recover("day")  # half an hour after the poll at 12:00
+    await sim.run_until("2026-11-21 14:01", MINUTE)
+
+    assert sim.state("daily_consumption") == "9.6"
+
+
+async def test_refreshing_by_hand_does_not_delay_the_next_poll(sim: Simulation, portal: FakePortal) -> None:
+    """Test pressing the refresh button again and again during a rate limit leaves the next poll five minutes away."""
+    await sim.start("2026-11-20 10:00")
+    portal.fail("day", NetzNoeRateLimitError("API rate limit exceeded"))
+    for _ in range(8):
+        await sim.entry.runtime_data.async_refresh()
+    assert sim.state("daily_consumption") == "unavailable"
+
+    portal.recover("day")
+    await sim.run_until("2026-11-20 10:06", MINUTE)
+
+    assert sim.state("daily_consumption") == "9.6"
 
 
 async def test_outage_across_a_month_change_is_caught_up(sim: Simulation, portal: FakePortal) -> None:
