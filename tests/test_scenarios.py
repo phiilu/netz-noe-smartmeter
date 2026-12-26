@@ -12,7 +12,9 @@ from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.util import dt as dt_util
 
 from custom_components.netz_noe_smartmeter.api import NetzNoeAuthError
+from custom_components.netz_noe_smartmeter.statistics import async_import_raw_statistics
 
+from .common import run_while_statistics_are_written
 from .fake_portal import FakePortal
 from .simulation import Simulation
 
@@ -305,7 +307,7 @@ CONSUMPTION = "netz_noe_smartmeter:at0020000000000000001000000654321"
 
 
 async def test_backfill_demand_leaves_the_consumption_alone(sim: Simulation, portal: FakePortal) -> None:
-    """Test the demand backfill imports the demand history and does not rebuild the consumption statistic."""
+    """Test the demand backfill imports the demand history and leaves the consumption statistic alone."""
     portal.set_demand("2025-03-12 19:00", 4.4)
     await sim.start("2026-11-20 10:00")
 
@@ -318,6 +320,133 @@ async def test_backfill_demand_leaves_the_consumption_alone(sim: Simulation, por
     assert len(await _days_with_demand(sim, "2025-01-01 00:00", "2026-12-01 00:00")) == 688
     consumption = await sim.statistics(CONSUMPTION, "day", "2025-01-01 00:00", "2026-12-01 00:00", {"change"})
     assert len(consumption) == 19  # still only what the polls imported, 1 to 19 November
+
+
+async def test_backfill_keeps_the_hours_the_portal_no_longer_has(sim: Simulation, portal: FakePortal) -> None:
+    """Test a backfill corrects the hours the portal has and leaves the older ones, the sum running through both."""
+    portal.set_energy("2026-11-15 00:00", None)
+    await sim.start("2026-11-20 10:00")
+    before = await sim.statistics(CONSUMPTION, "hour", "2026-11-01 00:00", "2026-11-10 11:00", {"state", "sum"})
+    assert len(before) == 9 * 24 + 11
+
+    portal.forget_before("2026-11-10 11:00")
+    portal.set_energy("2026-11-15 00:00", 0.5)
+    response = await sim.call("backfill_statistics", {"start_year": 2026})
+
+    assert response["total_entries"] == 13 + 9 * 24  # from 11:00 on the 10th to the 19th
+    assert response["total_kwh"] == 92.0  # 229 hours at 0.4 kWh, one slot of them 0.5 instead of 0.1
+    assert await sim.statistics(CONSUMPTION, "hour", "2026-11-01 00:00", "2026-11-10 11:00", {"state", "sum"}) == before
+    days = await sim.statistics(CONSUMPTION, "day", "2026-11-01 00:00", "2026-12-01 00:00", {"change", "sum"})
+    assert [row["change"] for row in days] == pytest.approx([9.6] * 14 + [10.0] + [9.6] * 4)
+    assert days[-1]["sum"] == pytest.approx(19 * 9.6 + 0.4)
+
+    await sim.run_until("2026-11-21 12:00")
+    days = await sim.statistics(CONSUMPTION, "day", "2026-11-20 00:00", "2026-12-01 00:00", {"change", "sum"})
+    assert [row["change"] for row in days] == pytest.approx([9.6])
+    assert days[-1]["sum"] == pytest.approx(20 * 9.6 + 0.4)
+
+
+async def test_demand_backfill_keeps_the_hours_the_portal_no_longer_has(sim: Simulation, portal: FakePortal) -> None:
+    """Test the peaks from before the portal's data stay in the demand statistic."""
+    portal.set_demand("2026-11-03 19:00", 4.4)
+    await sim.start("2026-11-20 10:00")
+
+    portal.forget_before("2026-11-10 11:00")
+    portal.set_demand("2026-11-12 08:00", 3.0)
+    _ = await sim.call("backfill_statistics", {"statistic": "demand", "start_year": 2026})
+
+    days = await sim.statistics(DEMAND, "day", "2026-11-01 00:00", "2026-12-01 00:00", {"max"})
+    assert [row["max"] for row in days] == [0.4] * 2 + [4.4] + [0.4] * 8 + [3.0] + [0.4] * 7
+
+
+async def test_backfill_keeps_the_hour_the_portal_has_only_part_of(sim: Simulation, portal: FakePortal) -> None:
+    """Test the hour in which the portal's data begins keeps its complete energy and peak."""
+    portal.set_demand("2026-11-10 11:00", 4.0)
+    await sim.start("2026-11-20 10:00")
+    hour = ("hour", "2026-11-10 11:00", "2026-11-10 12:00")
+    energy = await sim.statistics(CONSUMPTION, *hour, {"state", "sum"})
+    demand = await sim.statistics(DEMAND, *hour, {"mean", "min", "max"})
+
+    portal.forget_before("2026-11-10 11:30")
+    _ = await sim.call("backfill_statistics", {"start_year": 2026})
+    _ = await sim.call("backfill_statistics", {"statistic": "demand", "start_year": 2026})
+
+    assert await sim.statistics(CONSUMPTION, *hour, {"state", "sum"}) == energy
+    assert await sim.statistics(DEMAND, *hour, {"mean", "min", "max"}) == demand
+    days = await sim.statistics(CONSUMPTION, "day", "2026-11-01 00:00", "2026-12-01 00:00", {"change"})
+    assert [row["change"] for row in days] == pytest.approx([9.6] * 9 + [10.5] + [9.6] * 9)
+
+
+async def test_backfill_with_only_part_of_a_stored_hour_changes_nothing(sim: Simulation, portal: FakePortal) -> None:
+    """Test a portal that only has the end of the last stored hour leaves the statistic as it is."""
+    await sim.start("2026-11-20 10:00")
+    month = ("hour", "2026-11-01 00:00", "2026-12-01 00:00", {"state", "sum"})
+    before = await sim.statistics(CONSUMPTION, *month)
+
+    portal.forget_before("2026-11-19 23:30")
+    _ = await sim.call("backfill_statistics", {"start_year": 2026})
+
+    assert await sim.statistics(CONSUMPTION, *month) == before
+
+
+async def test_backfill_keeps_stored_hours_missing_in_the_middle(sim: Simulation, portal: FakePortal) -> None:
+    """Test an hour the portal has no value for keeps the stored one."""
+    await sim.start("2026-11-20 10:00")
+
+    for minute in ("00", "15", "30", "45"):
+        portal.set_energy(f"2026-11-15 07:{minute}", None)
+    response = await sim.call("backfill_statistics", {"start_year": 2026})
+
+    assert response["total_entries"] == 323 * 24 - 1  # 1 January to 19 November, without the lost hour
+    days = await sim.statistics(CONSUMPTION, "day", "2026-11-14 00:00", "2026-11-16 23:00", {"change"})
+    assert [row["change"] for row in days] == pytest.approx([9.6] * 3)
+
+
+async def test_backfill_keeps_a_stored_hour_missing_one_value(sim: Simulation, portal: FakePortal) -> None:
+    """Test an hour the portal only has three of four values for keeps its stored energy and peak."""
+    portal.set_demand("2026-11-15 07:15", 4.0)
+    await sim.start("2026-11-20 10:00")
+    month = ("hour", "2026-11-01 00:00", "2026-12-01 00:00")
+    energy = await sim.statistics(CONSUMPTION, *month, {"state", "sum"})
+    demand = await sim.statistics(DEMAND, *month, {"mean", "min", "max"})
+
+    portal.set_energy("2026-11-15 07:15", None)
+    _ = await sim.call("backfill_statistics", {"start_year": 2026})
+    _ = await sim.call("backfill_statistics", {"statistic": "demand", "start_year": 2026})
+
+    after = await sim.statistics(CONSUMPTION, *month, {"state", "change"})
+    assert [row["state"] for row in after] == [row["state"] for row in energy]
+    assert [row["change"] for row in after] == pytest.approx([row["state"] for row in energy])
+    assert await sim.statistics(DEMAND, *month, {"mean", "min", "max"}) == demand
+
+
+async def test_backfill_adds_an_hour_missing_one_value(sim: Simulation, portal: FakePortal) -> None:
+    """Test an hour without all four values is written where nothing is stored."""
+    portal.set_energy("2026-03-10 07:15", None)
+    await sim.start("2026-11-20 10:00")
+
+    _ = await sim.call("backfill_statistics", {"start_year": 2026})
+
+    rows = await sim.statistics(CONSUMPTION, "hour", "2026-03-10 06:00", "2026-03-10 09:00", {"change"})
+    assert [row["change"] for row in rows] == pytest.approx([0.4, 0.3, 0.4])
+
+
+async def test_poll_while_a_backfill_is_written_continues_the_new_sum(sim: Simulation, portal: FakePortal) -> None:
+    """Test a poll that imports while the recorder still writes a backfill waits for the new running sum."""
+    await sim.start("2026-11-20 10:00")
+    portal.forget_before("2026-11-10 00:00")
+    portal.set_energy("2026-11-15 00:00", 0.5)
+
+    async def poll() -> None:
+        sim.freezer.move_to(sim._local("2026-11-21 12:00"))
+        records = await portal.get_raw(sim.meter_id, date(2026, 11, 1), date(2026, 11, 21))
+        await async_import_raw_statistics(sim.hass, sim.meter_id, records)
+
+    with run_while_statistics_are_written(sim.hass, poll):
+        _ = await sim.call("backfill_statistics", {"start_year": 2026})
+
+    days = await sim.statistics(CONSUMPTION, "day", "2026-11-01 00:00", "2026-12-01 00:00", {"change"})
+    assert [row["change"] for row in days] == pytest.approx([9.6] * 14 + [10.0] + [9.6] * 5)
 
 
 async def test_get_peak_demand_per_month(sim: Simulation, portal: FakePortal) -> None:
@@ -420,7 +549,7 @@ async def test_peak_sensor_keeps_no_statistics_of_its_own(sim: Simulation) -> No
 async def test_backfill_picks_the_statistic(
     sim: Simulation, data: dict[str, object], consumption_calls: int, energy_community_calls: int
 ) -> None:
-    """Test the backfill rebuilds the statistic it was asked for, also with the older energy_community flag."""
+    """Test the backfill fills the statistic it was asked for, also with the older energy_community flag."""
     await sim.start("2026-11-29 10:00")
 
     with (

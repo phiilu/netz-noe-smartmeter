@@ -49,7 +49,7 @@ SERVICE_GET_PEAK_DEMAND = "get_peak_demand"
 
 
 class BackfillStatistic(StrEnum):
-    """The statistics backfill_statistics can rebuild."""
+    """The statistics backfill_statistics can fill."""
 
     CONSUMPTION = "consumption"
     DEMAND = "demand"
@@ -201,7 +201,7 @@ def async_setup_services(hass: HomeAssistant) -> None:
 
 
 def _backfill_statistic(call_data: _BackfillCall) -> BackfillStatistic:
-    """Return which statistic a backfill call rebuilds; energy_community is the older way to ask for that one."""
+    """Return which statistic a backfill call fills; energy_community is the older way to ask for that one."""
     statistic = call_data.get(ATTR_STATISTIC)
     if call_data[ATTR_ENERGY_COMMUNITY]:
         if statistic not in (None, BackfillStatistic.ENERGY_COMMUNITY):
@@ -211,7 +211,7 @@ def _backfill_statistic(call_data: _BackfillCall) -> BackfillStatistic:
 
 
 def _backfill(statistic: BackfillStatistic) -> Callable[..., Awaitable[BackfillResult | EnergyCommunityBackfillResult]]:
-    """Return the backfill that rebuilds a statistic."""
+    """Return the backfill that fills a statistic."""
     backfills: dict[BackfillStatistic, Callable[..., Awaitable[BackfillResult | EnergyCommunityBackfillResult]]] = {
         BackfillStatistic.CONSUMPTION: async_backfill_statistics,
         BackfillStatistic.DEMAND: async_backfill_demand_statistics,
