@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.3](https://github.com/phiilu/netz-noe-smartmeter/compare/v0.5.2...v0.5.3) (2026-12-26)
+
+
+### Bug Fixes
+
+* a backfill keeps the history the portal no longer has ([#87](https://github.com/phiilu/netz-noe-smartmeter/issues/87)) ([0e8261d](https://github.com/phiilu/netz-noe-smartmeter/commit/0e8261d10239d66eb2ea7670c6536ac512a37256))
+
 ## [0.5.2](https://github.com/phiilu/netz-noe-smartmeter/compare/v0.5.1...v0.5.2) (2026-12-25)
 
 
