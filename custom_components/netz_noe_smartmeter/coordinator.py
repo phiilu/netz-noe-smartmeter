@@ -106,7 +106,7 @@ def _split_of(
 class BackfillProgress:
     """Tracks backfill service progress for the UI sensor."""
 
-    state: str = "idle"  # idle, running, clearing, completed, failed
+    state: str = "idle"  # idle, running, writing, completed, failed
     current_chunk: int = 0
     total_chunks: int | None = None
     records_processed: int = 0

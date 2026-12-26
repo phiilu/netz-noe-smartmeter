@@ -6,7 +6,7 @@ import asyncio
 import calendar
 import logging
 import math
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from decimal import Decimal
@@ -19,8 +19,10 @@ from homeassistant.components.recorder.models import (
     StatisticMetaData,
 )
 from homeassistant.components.recorder.statistics import (
+    StatisticsRow,
     async_add_external_statistics,
     get_last_statistics,
+    statistics_during_period,
 )
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.recorder import get_instance
@@ -49,9 +51,10 @@ type ProgressCallback = Callable[[str, int, int, int, str], None]
 # Backfill settings
 BACKFILL_CHUNK_DAYS = 30
 BACKFILL_CHUNK_MAX_RETRIES = 3
-BACKFILL_CLEAR_CONFIRM_TIMEOUT_SECONDS = 15
 BACKFILL_DELAY_SECONDS = 3
 BACKFILL_MAX_DELAY_SECONDS = 120
+# Writing all hours of a meter takes the recorder a while on slow hardware
+BACKFILL_RECORDER_TIMEOUT_SECONDS = 300
 # The portal has no data before this year
 EARLIEST_DATA_YEAR = 2015
 
@@ -389,7 +392,7 @@ async def _import_energy_community_days(
 ) -> None:
     """Import the days as hourly statistics, on top of the last sum and after the last hour of each statistic.
 
-    Both are read right before, because a backfill can replace the statistics while the days are fetched.
+    Both are read right before, because a backfill can rewrite the statistics while the days are fetched.
     """
     last_stats = await asyncio.gather(*(_get_last_sum_and_end(hass, meta["statistic_id"]) for meta in metadata))
     for series, meta, (running_sum, last_end) in zip(ENERGY_COMMUNITY_SERIES, metadata, last_stats, strict=True):
@@ -530,44 +533,104 @@ async def _fetch_with_retries[T](
     return None
 
 
-async def _async_clear_statistics(hass: HomeAssistant, statistic_ids: list[str]) -> bool:
-    """Clear statistics and wait until the recorder confirms; False if it did not in time."""
-    instance = get_instance(hass)
+async def _async_recorder_caught_up(hass: HomeAssistant) -> bool:
+    """Wait until the recorder has done everything it was told so far; False if it has not in time.
+
+    Clearing no statistics changes nothing, but unlike an import the recorder confirms it.
+    """
     done_event = asyncio.Event()
 
-    def _clear_done() -> None:
+    def _done() -> None:
         _ = hass.loop.call_soon_threadsafe(done_event.set)
 
-    instance.async_clear_statistics(statistic_ids, on_done=_clear_done)
-    await instance.async_block_till_done()
+    get_instance(hass).async_clear_statistics([], on_done=_done)
     try:
-        async with asyncio.timeout(BACKFILL_CLEAR_CONFIRM_TIMEOUT_SECONDS):
+        async with asyncio.timeout(BACKFILL_RECORDER_TIMEOUT_SECONDS):
             _ = await done_event.wait()
     except TimeoutError:
         return False
     return True
 
 
-async def _async_replace_statistics(
+def _partial_first_hour(slots: Iterable[datetime]) -> datetime | None:
+    """Return the hour of the first slot if the hour's beginning is missing."""
+    first = min(slots)
+    return first.replace(minute=0) if first.minute else None
+
+
+def _merge_with_stored(stored: dict[datetime, StatisticsRow], hourly: dict[datetime, Decimal]) -> list[StatisticData]:
+    """Return the rows that bring a statistic up to date with the hourly energy, their sum continuing the stored one.
+
+    Hours before the first given one stay as they are and need no row. Later
+    hours that only the statistic has keep their energy and get a new sum.
+    """
+    first = min(hourly)
+    running_sum = Decimal(0)
+    merged: dict[datetime, Decimal] = {}
+    for start, row in stored.items():
+        if start < first:
+            running_sum = Decimal(str(row.get("sum") or 0))
+        else:
+            merged[start] = Decimal(str(row.get("state") or 0))
+    statistics, _ = _cumulative_statistics(merged | hourly, running_sum)
+    return statistics
+
+
+async def _async_stored_hours(hass: HomeAssistant, statistic_id: str) -> dict[datetime, StatisticsRow]:
+    """Return a statistic's hours by their start, oldest first."""
+    rows = await get_instance(hass).async_add_executor_job(
+        statistics_during_period,
+        hass,
+        dt_util.utc_from_timestamp(0),
+        None,
+        {statistic_id},
+        "hour",
+        None,
+        {"state", "sum"},
+    )
+    return {dt_util.utc_from_timestamp(cast(float, row.get("start"))): row for row in rows.get(statistic_id, [])}
+
+
+async def _async_write_backfill(
     hass: HomeAssistant,
-    imports: list[tuple[StatisticMetaData, list[StatisticData]]],
+    imports: list[tuple[StatisticMetaData, dict[datetime, Decimal] | dict[datetime, StatisticData]]],
+    partial_hour: datetime | None,
     statistics_name: str,
     progress_callback: ProgressCallback | None,
     progress: tuple[int, int, int],
 ) -> str | None:
-    """Clear the statistics, then import their rows; an error message if the recorder did not confirm the clear.
+    """Write hourly energy, or rows without a sum, over the stored hours; an error message if the recorder hangs.
 
-    Clearing first keeps rows of the incremental import from breaking the running sum.
+    Nothing is cleared: the portal only keeps about three years, and older
+    hours exist nowhere else. For the same reason partial_hour, where the
+    portal's data begins, does not replace a stored one. The recorder has to
+    catch up first, so that the hours an import added during the backfill get
+    their new sum too.
     """
     if progress_callback:
-        progress_callback("clearing", *progress, "Clearing existing statistics")
-    if not await _async_clear_statistics(hass, [meta["statistic_id"] for meta, _ in imports]):
-        error = f"Failed to clear existing {statistics_name}"
+        progress_callback("writing", *progress, "Writing statistics")
+    error = f"The recorder did not confirm writing the {statistics_name}"
+    if not await _async_recorder_caught_up(hass):
         _LOGGER.error("%s", error)
         return error
-    for meta, statistics in imports:
-        if statistics:
-            async_add_external_statistics(hass, meta, statistics)
+    writes: list[tuple[StatisticMetaData, list[StatisticData]]] = []
+    for meta, fetched in imports:
+        stored = await _async_stored_hours(hass, meta["statistic_id"])
+        if partial_hour is not None and partial_hour in stored:
+            _ = fetched.pop(partial_hour, None)
+        if not fetched:
+            continue
+        if kept := sum(start < min(fetched) for start in stored):
+            _LOGGER.info("Keeping %d hours before %s, which the portal did not return", kept, min(fetched))
+        if meta["has_sum"]:
+            writes.append((meta, _merge_with_stored(stored, cast(dict[datetime, Decimal], fetched))))
+        else:
+            writes.append((meta, list(cast(dict[datetime, StatisticData], fetched).values())))
+    for meta, statistics in writes:
+        async_add_external_statistics(hass, meta, statistics)
+    if not await _async_recorder_caught_up(hass):
+        _LOGGER.error("%s", error)
+        return error
     return None
 
 
@@ -652,7 +715,9 @@ async def async_backfill_statistics(
     start_year: int | None = None,
     progress_callback: ProgressCallback | None = None,
 ) -> BackfillResult:
-    """Rebuild the consumption statistic from the raw data since start_year, or the earliest data.
+    """Bring the consumption statistic up to date with the raw data since start_year, or the earliest data.
+
+    Hours the portal does not return stay as they are.
 
     progress_callback gets (state, current_chunk, estimated_total, values_so_far, date_range_str).
     """
@@ -667,27 +732,24 @@ async def async_backfill_statistics(
     # Aggregate 15-min intervals into hourly sums (HA requires top-of-hour timestamps)
     hourly = _aggregate_to_hourly(history.values)
     _LOGGER.info("Aggregated %d 15-min intervals into %d hourly buckets", len(history.values), len(hourly))
-    statistics, running_sum = _cumulative_statistics(hourly, Decimal(0))
+    first, last, total = min(hourly), max(hourly), float(sum(hourly.values()))
 
     progress = (history.chunks, history.chunks, len(history.values))
     metadata = _build_metadata(hass, meter_id)
-    if error := await _async_replace_statistics(
-        hass, [(metadata, statistics)], "statistics", progress_callback, progress
+    partial_hour = _partial_first_hour(history.values)
+    if error := await _async_write_backfill(
+        hass, [(metadata, dict(hourly))], partial_hour, "statistics", progress_callback, progress
     ):
         return BackfillResult(error=error)
     _LOGGER.info(
-        "Backfill complete: imported %d hourly entries (%s to %s, total=%.3f kWh)",
-        len(statistics),
-        statistics[0]["start"],
-        statistics[-1]["start"],
-        float(running_sum),
+        "Backfill complete: imported %d hourly entries (%s to %s, total=%.3f kWh)", len(hourly), first, last, total
     )
     return BackfillResult(
-        total_entries=len(statistics),
+        total_entries=len(hourly),
         total_15min_intervals=len(history.values),
-        total_kwh=round(float(running_sum), 3),
-        start=str(statistics[0]["start"]),
-        end=str(statistics[-1]["start"]),
+        total_kwh=round(total, 3),
+        start=str(first),
+        end=str(last),
         chunks_fetched=history.chunks,
     )
 
@@ -699,7 +761,7 @@ async def async_backfill_demand_statistics(
     start_year: int | None = None,
     progress_callback: ProgressCallback | None = None,
 ) -> BackfillResult:
-    """Rebuild the demand statistic from the raw data since start_year, or the earliest data.
+    """Bring the demand statistic up to date with the raw data since start_year, or the earliest data.
 
     Leaves the consumption statistic as it is. progress_callback gets the same
     arguments as for async_backfill_statistics.
@@ -715,8 +777,13 @@ async def async_backfill_demand_statistics(
 
     progress = (history.chunks, history.chunks, len(history.values))
     metadata = _demand_metadata(hass, meter_id)
-    if error := await _async_replace_statistics(
-        hass, [(metadata, statistics)], "demand statistics", progress_callback, progress
+    if error := await _async_write_backfill(
+        hass,
+        [(metadata, {row["start"]: row for row in statistics})],
+        _partial_first_hour(history.values),
+        "demand statistics",
+        progress_callback,
+        progress,
     ):
         return BackfillResult(error=error)
     _LOGGER.info(
@@ -803,20 +870,17 @@ async def async_backfill_energy_community_statistics(
         await asyncio.sleep(BACKFILL_DELAY_SECONDS)
 
     metadata = _energy_community_metadata(hass, meter_id)
-    imports = {
-        series.key: _cumulative_statistics(
-            _aggregate_to_hourly(_energy_community_intervals(fetched, series)), Decimal(0)
-        )
-        for series in ENERGY_COMMUNITY_SERIES
-    }
-    hours = sorted({row["start"] for statistics, _ in imports.values() for row in statistics})
+    intervals = {series.key: _energy_community_intervals(fetched, series) for series in ENERGY_COMMUNITY_SERIES}
+    hourly = {key: _aggregate_to_hourly(slots) for key, slots in intervals.items()}
+    hours = sorted({hour for series_hours in hourly.values() for hour in series_hours})
     if not hours:
         _LOGGER.warning("No energy community data found")
         return EnergyCommunityBackfillResult(error="No energy community data found")
 
-    if error := await _async_replace_statistics(
+    if error := await _async_write_backfill(
         hass,
-        [(meta, imports[series.key][0]) for series, meta in zip(ENERGY_COMMUNITY_SERIES, metadata, strict=True)],
+        [(meta, dict(hourly[series.key])) for series, meta in zip(ENERGY_COMMUNITY_SERIES, metadata, strict=True)],
+        _partial_first_hour(slot for slots in intervals.values() for slot in slots),
         "energy community statistics",
         progress_callback,
         (len(days), len(days), values),
@@ -826,8 +890,8 @@ async def async_backfill_energy_community_statistics(
     return EnergyCommunityBackfillResult(
         total_entries=len(hours),
         days_fetched=len(days),
-        self_coverage_kwh=round(float(imports["self_coverage"][1]), 3),
-        grid_leftover_kwh=round(float(imports["grid_leftover"][1]), 3),
+        self_coverage_kwh=round(float(sum(hourly["self_coverage"].values())), 3),
+        grid_leftover_kwh=round(float(sum(hourly["grid_leftover"].values())), 3),
         start=str(hours[0]),
         end=str(hours[-1]),
     )

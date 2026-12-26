@@ -100,7 +100,7 @@
   "services": {
     "backfill_statistics": {
       "name": "Backfill statistics",
-      "description": "Import historical 15-minute smart meter data into one of the meter's statistics: the consumption, the demand, or the two energy community statistics. Only that statistic is cleared before the import, all others stay as they are. Progress is shown by the Backfill status sensor.",
+      "description": "Import historical 15-minute smart meter data into one of the meter's statistics: the consumption, the demand, or the two energy community statistics. Hours the portal no longer has stay as they are, and so do all other statistics. Progress is shown by the Backfill status sensor.",
       "fields": {
         "config_entry_id": {
           "name": "Meter configuration",

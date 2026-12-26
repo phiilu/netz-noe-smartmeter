@@ -141,7 +141,7 @@ data:
   statistic: consumption  # optional: consumption (default), demand or energy_community
 ```
 
-Rebuilds one statistic. `energy_community` makes one request per day, about 20 minutes per year.
+Fills one statistic with everything the portal has, about the last three years. Older hours stay as they are. To start over, delete the statistic under **Developer Tools > Statistics** first. `energy_community` makes one request per day, about 20 minutes per year.
 
 ## When something is off
 

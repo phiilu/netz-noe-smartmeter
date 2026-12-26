@@ -327,24 +327,24 @@ class TestBackfillStatusSensor:
         assert attrs["records_processed"] == 14400
         assert attrs["current_date_range"] == "2023-05-05 to 2023-06-04"
 
-    def test_clearing_state_with_attributes(self) -> None:
-        """Test sensor shows clear phase progress."""
+    def test_writing_state_with_attributes(self) -> None:
+        """Test sensor shows progress while writing."""
         coord = MagicMock()
         coord.backfill_progress = BackfillProgress(
-            state="clearing",
+            state="writing",
             current_chunk=38,
             total_chunks=38,
             records_processed=99996,
-            current_date_range="Clearing existing statistics",
+            current_date_range="Writing statistics",
         )
         sensor = NetzNoeBackfillStatusSensor(coord, "meter123")
 
-        assert sensor.native_value == "clearing"
+        assert sensor.native_value == "writing"
         attrs = sensor.extra_state_attributes
         assert attrs["current_chunk"] == 38
         assert attrs["total_chunks"] == 38
         assert attrs["records_processed"] == 99996
-        assert attrs["current_date_range"] == "Clearing existing statistics"
+        assert attrs["current_date_range"] == "Writing statistics"
 
     def test_completed_state_with_summary(self) -> None:
         """Test sensor shows result after completion."""

@@ -56,12 +56,13 @@ class FakePortal:
     base_kwh: float = 0.1
     publish_delay: timedelta = timedelta(hours=6)
     reports_demand: bool = True
-    energy: dict[datetime, float] = field(default_factory=dict)
+    oldest_slot: datetime | None = None
+    energy: dict[datetime, float | None] = field(default_factory=dict)
     metered_demand: dict[datetime, float] = field(default_factory=dict)
     failures: dict[str, NetzNoeApiError] = field(default_factory=dict)
     requests: list[tuple[str, date, date]] = field(default_factory=list)
     response_shapes: dict[str, ResponseShape] = field(default_factory=dict)
-    _day_totals: dict[date, float] = field(default_factory=dict, repr=False)
+    _day_totals: dict[date, float | None] = field(default_factory=dict, repr=False)
 
     def set_energy(self, slot_start: str, kwh: float) -> None:
         """Set the energy of the slot starting at a local time."""
@@ -75,6 +76,16 @@ class FakePortal:
     def set_metered_demand(self, slot_start: str, kw: float) -> None:
         """Set the PeakDemand the portal reports for a slot, independent of its energy."""
         self.metered_demand[local_slot(slot_start)] = kw
+
+    def forget_before(self, slot_start: str) -> None:
+        """Drop everything before a local time, like the portal, which had about three years in December 2026."""
+        self.oldest_slot = local_slot(slot_start)
+        self._day_totals.clear()
+
+    def lose(self, slot_start: str) -> None:
+        """Report no energy for the slot starting at a local time until `set_energy`."""
+        self.energy[local_slot(slot_start)] = None
+        self._day_totals.clear()
 
     def fail(self, endpoint: str, error: NetzNoeApiError | None = None) -> None:
         """Make every request to an endpoint (day, week, year, raw) fail until `recover`."""
@@ -158,22 +169,25 @@ class FakePortal:
         slot = dt_util.as_utc(dt_util.start_of_local_day(day))
         end = dt_util.as_utc(dt_util.start_of_local_day(day + timedelta(days=1)))
         while slot < end:
-            yield slot
+            if self.oldest_slot is None or slot >= self.oldest_slot:
+                yield slot
             slot += SLOT
 
-    def _energy(self, slot: datetime) -> float:
+    def _energy(self, slot: datetime) -> float | None:
         return self.energy.get(slot, self.base_kwh)
 
     def _demand(self, slot: datetime) -> float | None:
         if not self.reports_demand:
             return None
-        return self.metered_demand.get(slot, round(self._energy(slot) * 4, 3))
+        energy = self._energy(slot)
+        return self.metered_demand.get(slot, None if energy is None else round(energy * 4, 3))
 
     def _day_total(self, day: date) -> float | None:
         if not self._published(day):
             return None
         if day not in self._day_totals:
-            self._day_totals[day] = round(sum(self._energy(slot) for slot in self._slots(day)), 3)
+            values = [energy for slot in self._slots(day) if (energy := self._energy(slot)) is not None]
+            self._day_totals[day] = round(sum(values), 3) if values else None
         return self._day_totals[day]
 
 

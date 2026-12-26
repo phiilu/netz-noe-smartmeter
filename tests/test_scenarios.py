@@ -320,6 +320,86 @@ async def test_backfill_demand_leaves_the_consumption_alone(sim: Simulation, por
     assert len(consumption) == 19  # still only what the polls imported, 1 to 19 November
 
 
+async def test_backfill_keeps_the_hours_the_portal_no_longer_has(sim: Simulation, portal: FakePortal) -> None:
+    """Test a backfill corrects the hours the portal has and leaves the older ones, the sum running through both."""
+    portal.lose("2026-11-15 00:00")
+    await sim.start("2026-11-20 10:00")
+    before = await sim.statistics(CONSUMPTION, "hour", "2026-11-01 00:00", "2026-11-10 11:00", {"state", "sum"})
+    assert len(before) == 9 * 24 + 11
+
+    portal.forget_before("2026-11-10 11:00")
+    portal.set_energy("2026-11-15 00:00", 0.5)
+    response = await sim.call("backfill_statistics", {"start_year": 2026})
+
+    assert response["total_entries"] == 13 + 9 * 24  # from 11:00 on the 10th to the 19th
+    assert response["total_kwh"] == 92.0  # 229 hours at 0.4 kWh, one slot of them 0.5 instead of 0.1
+    assert await sim.statistics(CONSUMPTION, "hour", "2026-11-01 00:00", "2026-11-10 11:00", {"state", "sum"}) == before
+    days = await sim.statistics(CONSUMPTION, "day", "2026-11-01 00:00", "2026-12-01 00:00", {"change", "sum"})
+    assert [row["change"] for row in days] == pytest.approx([9.6] * 14 + [10.0] + [9.6] * 4)
+    assert days[-1]["sum"] == pytest.approx(19 * 9.6 + 0.4)
+
+    await sim.run_until("2026-11-21 12:00")
+    days = await sim.statistics(CONSUMPTION, "day", "2026-11-20 00:00", "2026-12-01 00:00", {"change", "sum"})
+    assert [row["change"] for row in days] == pytest.approx([9.6])
+    assert days[-1]["sum"] == pytest.approx(20 * 9.6 + 0.4)
+
+
+async def test_demand_backfill_keeps_the_hours_the_portal_no_longer_has(sim: Simulation, portal: FakePortal) -> None:
+    """Test the peaks from before the portal's data stay in the demand statistic."""
+    portal.set_demand("2026-11-03 19:00", 4.4)
+    await sim.start("2026-11-20 10:00")
+
+    portal.forget_before("2026-11-10 11:00")
+    portal.set_demand("2026-11-12 08:00", 3.0)
+    _ = await sim.call("backfill_statistics", {"statistic": "demand", "start_year": 2026})
+
+    days = await sim.statistics(DEMAND, "day", "2026-11-01 00:00", "2026-12-01 00:00", {"max"})
+    assert [row["max"] for row in days] == [0.4] * 2 + [4.4] + [0.4] * 8 + [3.0] + [0.4] * 7
+
+
+async def test_backfill_keeps_the_hour_the_portal_has_only_part_of(sim: Simulation, portal: FakePortal) -> None:
+    """Test the hour in which the portal's data begins keeps its complete energy and peak."""
+    portal.set_demand("2026-11-10 11:00", 4.0)
+    await sim.start("2026-11-20 10:00")
+    hour = ("hour", "2026-11-10 11:00", "2026-11-10 12:00")
+    energy = await sim.statistics(CONSUMPTION, *hour, {"state", "sum"})
+    demand = await sim.statistics(DEMAND, *hour, {"mean", "min", "max"})
+
+    portal.forget_before("2026-11-10 11:30")
+    _ = await sim.call("backfill_statistics", {"start_year": 2026})
+    _ = await sim.call("backfill_statistics", {"statistic": "demand", "start_year": 2026})
+
+    assert await sim.statistics(CONSUMPTION, *hour, {"state", "sum"}) == energy
+    assert await sim.statistics(DEMAND, *hour, {"mean", "min", "max"}) == demand
+    days = await sim.statistics(CONSUMPTION, "day", "2026-11-01 00:00", "2026-12-01 00:00", {"change"})
+    assert [row["change"] for row in days] == pytest.approx([9.6] * 9 + [10.5] + [9.6] * 9)
+
+
+async def test_backfill_with_only_part_of_a_stored_hour_changes_nothing(sim: Simulation, portal: FakePortal) -> None:
+    """Test a portal that only has the end of the last stored hour leaves the statistic as it is."""
+    await sim.start("2026-11-20 10:00")
+    month = ("hour", "2026-11-01 00:00", "2026-12-01 00:00", {"state", "sum"})
+    before = await sim.statistics(CONSUMPTION, *month)
+
+    portal.forget_before("2026-11-19 23:30")
+    _ = await sim.call("backfill_statistics", {"start_year": 2026})
+
+    assert await sim.statistics(CONSUMPTION, *month) == before
+
+
+async def test_backfill_keeps_stored_hours_missing_in_the_middle(sim: Simulation, portal: FakePortal) -> None:
+    """Test an hour the portal has no value for keeps the stored one."""
+    await sim.start("2026-11-20 10:00")
+
+    for minute in ("00", "15", "30", "45"):
+        portal.lose(f"2026-11-15 07:{minute}")
+    response = await sim.call("backfill_statistics", {"start_year": 2026})
+
+    assert response["total_entries"] == 323 * 24 - 1  # 1 January to 19 November, without the lost hour
+    days = await sim.statistics(CONSUMPTION, "day", "2026-11-14 00:00", "2026-11-16 23:00", {"change"})
+    assert [row["change"] for row in days] == pytest.approx([9.6] * 3)
+
+
 async def test_get_peak_demand_per_month(sim: Simulation, portal: FakePortal) -> None:
     """Test the action returns each month's peak and the exact slot, in local time."""
     portal.set_demand("2026-09-14 19:15", 3.2)
