@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.5.4](https://github.com/phiilu/netz-noe-smartmeter/compare/v0.5.3...v0.5.4) (2026-12-26)
+
+
+### Bug Fixes
+
+* the backfill status no longer gets stuck on running ([#90](https://github.com/phiilu/netz-noe-smartmeter/issues/90)) ([47c6b70](https://github.com/phiilu/netz-noe-smartmeter/commit/47c6b701f4325f483c7d41391bc21d0f57b84e1b))
+* the backfill status no longer says failed when everything was written ([#92](https://github.com/phiilu/netz-noe-smartmeter/issues/92)) ([43b3319](https://github.com/phiilu/netz-noe-smartmeter/commit/43b331959c7c18041f1915452f88bbff86f09e0b))
+* the portal is asked less often while it limits requests or is under maintenance ([#89](https://github.com/phiilu/netz-noe-smartmeter/issues/89)) ([2c5efab](https://github.com/phiilu/netz-noe-smartmeter/commit/2c5efab68dacb33076c96953840f78aceae2df84))
+
 ## [0.5.3](https://github.com/phiilu/netz-noe-smartmeter/compare/v0.5.2...v0.5.3) (2026-12-26)
 
 
