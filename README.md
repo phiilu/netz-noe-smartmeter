@@ -18,7 +18,7 @@ Fetches your consumption every 6 hours. The portal publishes a day after it ends
 ## Features
 
 - Daily, weekly, monthly and yearly consumption
-- Hourly statistics for the Energy dashboard, backfilled to the meter's installation
+- Hourly statistics for the Energy dashboard, backfilled with everything the portal has, about three years
 - Monthly peak demand (Leistungsspitze) as sensors, a statistic and an action
 - Energy community (EEG) share, for meters in one
 - Refresh button, diagnostics, reauth
@@ -61,7 +61,7 @@ The **Refresh data** button fetches now. On a Monday the weekly sensor still sho
 
 **Settings > Dashboards > Energy > Grid consumption** (or Return to grid for a feed-in meter): pick the meter's statistic, named after the integration entry. Then run the [backfill](#backfill) once. [Screenshot](docs/recipes.md#energy-dashboard).
 
-**Set up before 0.2.0?** All meters shared `netz_noe_smartmeter:grid_consumption`. One meter keeps it, so a single meter needs nothing. With several meters, run the backfill once per meter. To move the one that kept it to its own statistic: remove and re-add the entry, backfill, reselect it in the Energy dashboard, and delete the old statistic under **Developer Tools > Statistics**.
+**Set up before 0.2.0?** All meters shared `netz_noe_smartmeter:grid_consumption`. One meter keeps it, so a single meter needs nothing. With several meters, delete it under **Developer Tools > Statistics**, so that no hours of the other meters stay in it, then run the backfill once per meter. To move the one that kept it to its own statistic: remove and re-add the entry, backfill, reselect it in the Energy dashboard, and delete the old statistic under **Developer Tools > Statistics**.
 
 ## Energy community (EEG)
 

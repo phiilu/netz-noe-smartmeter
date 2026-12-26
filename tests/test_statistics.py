@@ -32,6 +32,7 @@ from custom_components.netz_noe_smartmeter.api import (
 )
 from custom_components.netz_noe_smartmeter.const import CONF_STATISTIC_ID, DOMAIN, LEGACY_STATISTIC_ID
 from custom_components.netz_noe_smartmeter.statistics import (
+    RECORDER_TIMEOUT_ERROR,
     BackfillResult,
     EnergyCommunityDay,
     _aggregate_to_hourly,
@@ -53,7 +54,12 @@ from custom_components.netz_noe_smartmeter.statistics import (
     statistic_id_for,
 )
 
-from .common import MockConfigEntry, async_wait_recording_done, statistics_during_period
+from .common import (
+    MockConfigEntry,
+    async_wait_recording_done,
+    run_while_statistics_are_written,
+    statistics_during_period,
+)
 from .conftest import MOCK_METER_ID
 
 STATISTIC_ID = statistic_id_for("meter1")
@@ -749,12 +755,9 @@ async def test_backfill_auth_error_is_not_retried(hass: HomeAssistant) -> None:
 
 
 @pytest.mark.parametrize("confirmations", [0, 1], ids=["before", "after"])
-@pytest.mark.parametrize(
-    ("backfill", "name"),
-    [(async_backfill_statistics, "statistics"), (async_backfill_demand_statistics, "demand statistics")],
-)
+@pytest.mark.parametrize("backfill", [async_backfill_statistics, async_backfill_demand_statistics])
 async def test_backfill_recorder_timeout_returns_error(
-    freezer: FrozenDateTimeFactory, hass: HomeAssistant, backfill: Backfill, name: str, confirmations: int
+    freezer: FrozenDateTimeFactory, hass: HomeAssistant, backfill: Backfill, confirmations: int
 ) -> None:
     """Test the backfill fails if the recorder does not catch up, before writing the rows or after."""
     api = MagicMock()
@@ -765,14 +768,14 @@ async def test_backfill_recorder_timeout_returns_error(
         patch(PATCH_GET_INSTANCE) as mock_inst,
         patch(
             "custom_components.netz_noe_smartmeter.statistics._async_recorder_caught_up",
-            side_effect=[True] * confirmations + [False],
+            side_effect=[None] * confirmations + [TimeoutError],
         ),
     ):
         _mock_recorder(mock_inst)
         freezer.move_to(datetime(2025, 1, 15, 12, tzinfo=dt_util.get_default_time_zone()))
         result = await backfill(hass, api, "meter1", start_year=2025)
 
-    assert result.get("error") == f"The recorder did not confirm writing the {name}"
+    assert result == {"error": RECORDER_TIMEOUT_ERROR}
     assert mock_add.call_count == confirmations
 
 
@@ -1315,7 +1318,7 @@ async def test_backfill_energy_community_recorder_timeout(hass: HomeAssistant, f
     ):
         result = await async_backfill_energy_community_statistics(hass, api, "meter1")
 
-    assert result == {"error": "The recorder did not confirm writing the energy community statistics"}
+    assert result == {"error": RECORDER_TIMEOUT_ERROR}
     mock_add.assert_not_called()
 
 
@@ -1339,3 +1342,47 @@ async def test_backfill_energy_community_keeps_older_hours(hass: HomeAssistant, 
     for statistic_id, start, per_hour in ((SELF_COVERAGE_ID, 5.0, 1.0), (GRID_LEFTOVER_ID, 7.0, 2.0)):
         sums = [row["sum"] for row in rows[statistic_id]]
         assert (len(sums), sums[0], sums[1], sums[-1]) == (49, start, start + per_hour, start + 48 * per_hour)
+
+
+async def _hourly_changes(hass: HomeAssistant, statistic_id: str) -> list[float]:
+    """Return what each hour of a statistic adds to its sum."""
+    await async_wait_recording_done(hass)
+    rows = await get_instance(hass).async_add_executor_job(
+        statistics_during_period, hass, datetime(2025, 1, 1, tzinfo=UTC), None, {statistic_id}, "hour", None, {"change"}
+    )
+    return [cast(float, row["change"]) for row in rows[statistic_id]]
+
+
+async def test_backfill_energy_community_with_a_gap_in_one_series(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """Test a value missing in one statistic keeps its stored hour there and still updates the other one."""
+    freezer.move_to("2026-01-02 12:00:00-08:00")
+    api = _ec_backfill_api({2026: _year_response(1)})
+    with patch(PATCH_SLEEP, new_callable=AsyncMock):
+        _ = await async_backfill_energy_community_statistics(hass, api, "meter1")
+        later = _ec_response(value=0.5)
+        later["selfCoverageValues"] = [None, *[0.5] * 95]
+        api.get_day = AsyncMock(return_value=later)
+        _ = await async_backfill_energy_community_statistics(hass, api, "meter1")
+
+    assert await _hourly_changes(hass, SELF_COVERAGE_ID) == [1.0] + [2.0] * 23
+    assert await _hourly_changes(hass, GRID_LEFTOVER_ID) == [4.0] * 24
+
+
+async def test_energy_community_poll_while_a_backfill_is_written(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """Test a poll that imports while the recorder still writes a backfill waits for the new running sums."""
+    freezer.move_to("2026-01-02 12:00:00-08:00")
+    api = _ec_backfill_api({2026: _year_response(1)})
+    with patch(PATCH_SLEEP, new_callable=AsyncMock):
+        _ = await async_backfill_energy_community_statistics(hass, api, "meter1")
+        api.get_day = AsyncMock(return_value=_ec_response(value=0.5))
+        poll = partial(async_import_energy_community_statistics, hass, "meter1", _ec_day(date(2026, 1, 2)), AsyncMock())
+        with run_while_statistics_are_written(hass, poll):
+            _ = await async_backfill_energy_community_statistics(hass, api, "meter1")
+            await hass.async_block_till_done()
+
+    assert await _hourly_changes(hass, SELF_COVERAGE_ID) == [2.0] * 24 + [1.0] * 24
+    assert await _hourly_changes(hass, GRID_LEFTOVER_ID) == [4.0] * 24 + [2.0] * 24

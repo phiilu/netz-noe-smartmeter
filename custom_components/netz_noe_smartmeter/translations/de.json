@@ -112,7 +112,7 @@
         },
         "statistic": {
           "name": "Statistik",
-          "description": "Die Statistik, die neu aufgebaut wird. „Energiegemeinschaft“ braucht eine Anfrage pro Tag der Mitgliedschaft und kann daher länger dauern."
+          "description": "Die Statistik, die nachgeladen wird. „Energiegemeinschaft“ braucht eine Anfrage pro Tag der Mitgliedschaft und kann daher länger dauern."
         },
         "energy_community": {
           "name": "Energiegemeinschaft",

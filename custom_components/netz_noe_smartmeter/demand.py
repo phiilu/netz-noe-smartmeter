@@ -39,6 +39,11 @@ def slot_start(endtime: str | None) -> datetime | None:
     return (end if end.tzinfo else end.replace(tzinfo=UTC)) - SLOT
 
 
+def hour_start(slot: datetime) -> datetime:
+    """Return the start of the hour a slot is in."""
+    return slot.replace(minute=0, second=0, microsecond=0)
+
+
 def demand_from_raw(records: list[RawRecord]) -> dict[datetime, float]:
     """Return each slot's demand in kW, keyed by the start of the slot.
 
@@ -93,7 +98,7 @@ def hourly_demand(demand: Mapping[datetime, float]) -> list[StatisticData]:
     """
     hours: dict[datetime, list[float]] = {}
     for slot in sorted(demand):
-        hours.setdefault(slot.replace(minute=0, second=0, microsecond=0), []).append(demand[slot])
+        hours.setdefault(hour_start(slot), []).append(demand[slot])
     return [
         StatisticData(
             start=hour, mean=round(sum(values) / len(values), 3), min=round(min(values), 3), max=round(max(values), 3)

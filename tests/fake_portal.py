@@ -64,8 +64,8 @@ class FakePortal:
     response_shapes: dict[str, ResponseShape] = field(default_factory=dict)
     _day_totals: dict[date, float | None] = field(default_factory=dict, repr=False)
 
-    def set_energy(self, slot_start: str, kwh: float) -> None:
-        """Set the energy of the slot starting at a local time."""
+    def set_energy(self, slot_start: str, kwh: float | None) -> None:
+        """Set the energy of the slot starting at a local time, None for a value the portal lacks."""
         self.energy[local_slot(slot_start)] = kwh
         self._day_totals.clear()
 
@@ -80,11 +80,6 @@ class FakePortal:
     def forget_before(self, slot_start: str) -> None:
         """Drop everything before a local time, like the portal, which had about three years in December 2026."""
         self.oldest_slot = local_slot(slot_start)
-        self._day_totals.clear()
-
-    def lose(self, slot_start: str) -> None:
-        """Report no energy for the slot starting at a local time until `set_energy`."""
-        self.energy[local_slot(slot_start)] = None
         self._day_totals.clear()
 
     def fail(self, endpoint: str, error: NetzNoeApiError | None = None) -> None:

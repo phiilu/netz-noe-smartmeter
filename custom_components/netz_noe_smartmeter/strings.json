@@ -112,7 +112,7 @@
         },
         "statistic": {
           "name": "Statistic",
-          "description": "Which statistic to rebuild. Energy community needs one request per day in the energy community, so it can take a while."
+          "description": "Which statistic to fill. Energy community needs one request per day in the energy community, so it can take a while."
         },
         "energy_community": {
           "name": "Energy community",
