@@ -45,8 +45,8 @@ from .statistics import (
 
 _LOGGER = logging.getLogger(__name__)
 
-# How long the poll after a failed one waits, in seconds. Maintenance and rate limits double it with every failed
-# poll: maintenance up to 2 hours, so that the sensors are back soon after it, rate limits up to the regular interval.
+# How long the poll after a failed one waits, in seconds. During maintenance and rate limits it grows: maintenance up to
+# 2 hours, so that the sensors are back soon after it, rate limits up to the regular interval.
 MAINTENANCE_MAX_PAUSE_SECONDS = 7200
 MAINTENANCE_PAUSE_SECONDS = 1800
 NO_DATA_PAUSE_SECONDS = 1800
@@ -195,7 +195,7 @@ class NetzNoeCoordinator(DataUpdateCoordinator[NetzNoeData]):
     api: NetzNoeApi
     session: aiohttp.ClientSession
     meter_id: str
-    _failed_polls: int
+    _failing_since: datetime | None
     _first_refresh: bool
     _energy_community_day: EnergyCommunityDay | None
     _month_peak: Peak | None
@@ -221,7 +221,7 @@ class NetzNoeCoordinator(DataUpdateCoordinator[NetzNoeData]):
         self.session = session
         config_data = cast(NetzNoeConfigData, cast(object, config_entry.data))
         self.meter_id = config_data[CONF_METER_ID]
-        self._failed_polls = 0
+        self._failing_since = None
         self._first_refresh = True
         self._energy_community_day = None
         self._month_peak = None
@@ -240,10 +240,19 @@ class NetzNoeCoordinator(DataUpdateCoordinator[NetzNoeData]):
 
     @override
     async def _async_update_data(self) -> NetzNoeData:
-        """Fetch data from the API, counting the failed polls in a row."""
-        self._failed_polls += 1
+        """Fetch data from the API, remembering since when that fails."""
         try:
-            data = await self._fetch_all_data()
+            data = await self._poll()
+        except UpdateFailed:
+            self._failing_since = self._failing_since or dt_util.utcnow()
+            raise
+        self._failing_since = None
+        return data
+
+    async def _poll(self) -> NetzNoeData:
+        """Fetch data from the API, its errors as Home Assistant expects them."""
+        try:
+            return await self._fetch_all_data()
         except NetzNoeAuthError as err:
             raise ConfigEntryAuthFailed("Authentication failed. Check credentials.") from err
         except NetzNoeMaintenanceError as err:
@@ -257,12 +266,15 @@ class NetzNoeCoordinator(DataUpdateCoordinator[NetzNoeData]):
             ) from err
         except NetzNoeApiError as err:
             raise UpdateFailed(f"Error communicating with API: {err}") from err
-        self._failed_polls = 0
-        return data
 
-    def _growing_pause(self, first: int, longest: int) -> int:
-        """Return the pause after a failed poll: first, doubled by each failed one before it, up to longest."""
-        return min(first << (self._failed_polls - 1), longest)
+    def _growing_pause(self, first: int, longest: int) -> float:
+        """Return the pause after a failed poll: as long as the polls have been failing, from first up to longest.
+
+        Unlike with a count of failed polls, refreshing by hand meanwhile doesn't make it longer.
+        """
+        if self._failing_since is None:
+            return first
+        return min(max(first, (dt_util.utcnow() - self._failing_since).total_seconds()), longest)
 
     async def _fetch_all_data(self) -> NetzNoeData:
         """Fetch all data from the API in parallel.
@@ -341,7 +353,7 @@ class NetzNoeCoordinator(DataUpdateCoordinator[NetzNoeData]):
 
         if data.daily_date is None and data.week_start is None and not years:
             raise UpdateFailed(
-                "No consumption data", retry_after=NO_DATA_PAUSE_SECONDS if self._failed_polls == 1 else None
+                "No consumption data", retry_after=NO_DATA_PAUSE_SECONDS if self._failing_since is None else None
             )
         return data
 
