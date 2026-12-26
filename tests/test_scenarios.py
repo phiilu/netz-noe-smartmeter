@@ -645,6 +645,9 @@ async def test_cancelled_backfill_is_failed(sim: Simulation, portal: FakePortal)
             _ = await backfill
 
     assert sim.state("backfill_status") == "failed"
+    status = sim.hass.states.get(sim.entity_id("backfill_status"))
+    assert status is not None
+    assert status.attributes["result"] == "Stopped before it was done"
     _ = await sim.call("backfill_statistics", {"start_year": 2026})
     assert sim.state("backfill_status") == "completed"
 
@@ -701,6 +704,28 @@ async def test_backfill_cancelled_while_writing_keeps_the_sum(sim: Simulation, p
 
     days = await sim.statistics(CONSUMPTION, "day", "2026-11-01 00:00", "2026-12-01 00:00", {"change"})
     assert [row["change"] for row in days] == pytest.approx([9.6] * 14 + [10.0] + [9.6] * 5)
+
+
+async def test_status_follows_the_writing_after_the_backfill_is_cancelled(sim: Simulation) -> None:
+    """Test a backfill cancelled while it writes shows writing until it is done, then its result."""
+    await sim.start("2026-11-20 10:00")
+
+    async def cancel() -> None:
+        _ = backfill.cancel()
+
+    with run_while_statistics_are_written(sim.hass, cancel):
+        backfill = sim.hass.async_create_task(
+            sim.hass.services.async_call(DOMAIN, "backfill_statistics", {"start_year": 2026}, blocking=True)
+        )
+        with pytest.raises(asyncio.CancelledError):
+            _ = await backfill
+        assert sim.state("backfill_status") == "writing"
+        await sim.hass.async_block_till_done(wait_background_tasks=True)
+
+    assert sim.state("backfill_status") == "completed"
+    status = sim.hass.states.get(sim.entity_id("backfill_status"))
+    assert status is not None
+    assert status.attributes["result"] == "7752 entries, 3100.8 kWh"
 
 
 async def test_backfill_rejects_two_statistics(sim: Simulation) -> None:

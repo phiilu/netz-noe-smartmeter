@@ -101,37 +101,45 @@ def async_setup_services(hass: HomeAssistant) -> None:
         def finish(state: BackfillState, summary: str) -> None:
             report(replace(coord.backfill_progress, state=state, result_summary=summary))
 
+        async def run() -> BackfillResult | EnergyCommunityBackfillResult:
+            """Run the backfill and show how it ended."""
+            result: BackfillResult | EnergyCommunityBackfillResult
+            try:
+                result = await _backfill(statistic)(
+                    hass,
+                    coord.api,
+                    coord.meter_id,
+                    start_year=call_data.get(ATTR_START_YEAR),
+                    progress_callback=on_progress,
+                )
+            except NetzNoeApiError as err:
+                result = BackfillResult(error=str(err))
+            except asyncio.CancelledError:
+                finish(BackfillState.FAILED, "Stopped before it was done")
+                raise
+            except Exception:
+                finish(BackfillState.FAILED, "Unexpected error during backfill")
+                raise
+
+            if "error" in result:
+                finish(BackfillState.FAILED, result["error"])
+                raise HomeAssistantError(result["error"])
+            finish(BackfillState.COMPLETED, _summary(result))
+            return result
+
         report(BackfillProgress(BackfillState.RUNNING))
         # A task of the entry, so that it ends with the entry and its portal session
-        backfill = entry.async_create_background_task(
-            hass,
-            _backfill(statistic)(
-                hass,
-                coord.api,
-                coord.meter_id,
-                start_year=call_data.get(ATTR_START_YEAR),
-                progress_callback=on_progress,
-            ),
-            f"{DOMAIN} backfill",
-        )
-        result: BackfillResult | EnergyCommunityBackfillResult
+        backfill = entry.async_create_background_task(hass, run(), f"{DOMAIN} backfill")
         try:
-            result = await backfill
-        except NetzNoeApiError as err:
-            result = BackfillResult(error=str(err))
+            result = await asyncio.shield(backfill)
         except asyncio.CancelledError:
-            finish(BackfillState.FAILED, "Stopped before it was done")
-            if (caller := asyncio.current_task()) is not None and caller.cancelling():
-                raise
-            raise HomeAssistantError("The backfill was stopped, because the meter was unloaded") from None
-        except Exception:
-            finish(BackfillState.FAILED, "Unexpected error during backfill")
+            if (caller := asyncio.current_task()) is None or not caller.cancelling():
+                raise HomeAssistantError("The backfill was stopped, because the meter was unloaded") from None
+            # Writing always runs to the end, so the status waits for its outcome
+            if coord.backfill_progress.state is BackfillState.RUNNING:
+                _ = backfill.cancel()
+                _ = await asyncio.wait([backfill])
             raise
-
-        if "error" in result:
-            finish(BackfillState.FAILED, result["error"])
-            raise HomeAssistantError(result["error"])
-        finish(BackfillState.COMPLETED, _summary(result))
 
         return cast(ServiceResponse, cast(object, result))
 
