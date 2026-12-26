@@ -185,6 +185,32 @@ class TestSession:
         assert mock_session.post.call_count == 2
         assert mock_session.get.call_count == 3
 
+    async def test_cancelled_login_is_repeated_by_a_waiting_request(
+        self, mock_session: MagicMock, api: NetzNoeApi
+    ) -> None:
+        """Test a request waiting for a login that gets cancelled logs in itself instead of going on without."""
+        login_started = asyncio.Event()
+
+        async def never_answers(*_: object) -> None:
+            login_started.set()
+            await asyncio.Event().wait()
+
+        hanging = MagicMock()
+        hanging.__aenter__ = never_answers
+        mock_session.post = MagicMock(side_effect=[hanging, _mock_response(200)])
+        mock_session.get = MagicMock(return_value=_mock_response(200, {"meteredValues": []}))
+
+        cancelled = asyncio.create_task(api.get_day("m", date(2025, 1, 15)))
+        await login_started.wait()
+        waiting = asyncio.create_task(api.get_day("m", date(2025, 1, 15)))
+        await asyncio.sleep(0)
+        _ = cancelled.cancel()
+
+        _ = await waiting
+        assert cancelled.cancelled()
+        assert mock_session.post.call_count == 2
+        assert mock_session.get.call_count == 1
+
     async def test_failed_login_is_repeated_before_the_next_request(
         self, mock_session: MagicMock, api: NetzNoeApi
     ) -> None:

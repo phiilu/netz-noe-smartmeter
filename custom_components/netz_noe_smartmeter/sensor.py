@@ -538,7 +538,7 @@ class NetzNoeBackfillStatusSensor(SensorEntity):
         """Return progress details as attributes."""
         progress = self._coordinator.backfill_progress
         attrs: dict[str, object] = {}
-        if progress.state in {"running", "writing"}:
+        if progress.active:
             attrs["current_chunk"] = progress.current_chunk
             if progress.total_chunks:
                 attrs["total_chunks"] = progress.total_chunks

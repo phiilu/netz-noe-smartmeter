@@ -11,6 +11,7 @@ from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from decimal import Decimal
+from enum import StrEnum
 from functools import partial
 from typing import TypedDict, cast
 
@@ -47,8 +48,19 @@ from .demand import demand_from_raw, hour_start, hourly_demand, slot_start
 
 _LOGGER = logging.getLogger(__name__)
 
+
+class BackfillState(StrEnum):
+    """What a meter's backfill is doing: idle until the first one, then running, writing and completed or failed."""
+
+    IDLE = "idle"
+    RUNNING = "running"
+    WRITING = "writing"
+    COMPLETED = "completed"
+    FAILED = "failed"
+
+
 # Gets (state, current step, estimated steps, values so far, what is being fetched)
-type ProgressCallback = Callable[[str, int, int, int, str], None]
+type ProgressCallback = Callable[[BackfillState, int, int, int, str], None]
 
 # Backfill settings
 BACKFILL_CHUNK_DAYS = 30
@@ -637,7 +649,15 @@ async def _async_write_over_stored(hass: HomeAssistant, backfilled: _BackfilledS
 
 
 async def _async_write_backfill(hass: HomeAssistant, statistics: list[_BackfilledStatistic]) -> str | None:
-    """Write what a backfill fetched over the stored hours; an error message if the recorder hangs.
+    """Write what a backfill fetched, to the end even if the backfill is cancelled; an error message if it fails.
+
+    Otherwise the lock on the running sums would be released with the rows still waiting in the recorder.
+    """
+    return await asyncio.shield(hass.async_create_task(_async_write_all(hass, statistics)))
+
+
+async def _async_write_all(hass: HomeAssistant, statistics: list[_BackfilledStatistic]) -> str | None:
+    """Write the statistics over the stored hours; an error message if the recorder hangs.
 
     Nothing is cleared: the portal only keeps about three years, and older
     hours exist nowhere else. The recorder has to catch up first, so that the
@@ -697,7 +717,9 @@ async def async_fetch_raw_history[V](
         chunks += 1
         _LOGGER.debug("Raw chunk %d: %s to %s, %d records", chunks, chunk_start, chunk_end, len(chunk))
         if progress_callback:
-            progress_callback("running", chunks, estimated_chunks, len(values), f"{chunk_start} to {chunk_end}")
+            progress_callback(
+                BackfillState.RUNNING, chunks, estimated_chunks, len(values), f"{chunk_start} to {chunk_end}"
+            )
 
         chunk_start = chunk_end
         if chunk_start < end_date:
@@ -756,7 +778,9 @@ async def async_backfill_statistics(
     first, last, total = min(hourly), max(hourly), float(sum(hourly.values()))
 
     if progress_callback:
-        progress_callback("writing", history.chunks, history.chunks, len(history.values), "Writing statistics")
+        progress_callback(
+            BackfillState.WRITING, history.chunks, history.chunks, len(history.values), "Writing statistics"
+        )
     if error := await _async_write_backfill(
         hass, [_backfilled_energy(_build_metadata(hass, meter_id), history.values)]
     ):
@@ -796,7 +820,9 @@ async def async_backfill_demand_statistics(
         return BackfillResult(error="No raw data returned")
 
     if progress_callback:
-        progress_callback("writing", history.chunks, history.chunks, len(history.values), "Writing statistics")
+        progress_callback(
+            BackfillState.WRITING, history.chunks, history.chunks, len(history.values), "Writing statistics"
+        )
     backfilled = _BackfilledStatistic(_demand_metadata(hass, meter_id), statistics, _incomplete_hours(history.values))
     if error := await _async_write_backfill(hass, [backfilled]):
         return BackfillResult(error=error)
@@ -880,7 +906,7 @@ async def async_backfill_energy_community_statistics(
             fetched.append(ec_day)
             values += sum(value is not None for value in ec_day.self_coverage)
         if progress_callback:
-            progress_callback("running", number, len(days), values, str(day))
+            progress_callback(BackfillState.RUNNING, number, len(days), values, str(day))
         await asyncio.sleep(BACKFILL_DELAY_SECONDS)
 
     metadata = _energy_community_metadata(hass, meter_id)
@@ -892,7 +918,7 @@ async def async_backfill_energy_community_statistics(
         return EnergyCommunityBackfillResult(error="No energy community data found")
 
     if progress_callback:
-        progress_callback("writing", len(days), len(days), values, "Writing statistics")
+        progress_callback(BackfillState.WRITING, len(days), len(days), values, "Writing statistics")
     if error := await _async_write_backfill(
         hass,
         [

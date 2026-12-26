@@ -35,6 +35,7 @@ from .api import (
 from .const import CONF_METER_ID, DEFAULT_SCAN_INTERVAL_HOURS, DOMAIN, NetzNoeConfigData
 from .demand import Peak, demand_from_raw, period_peaks
 from .statistics import (
+    BackfillState,
     EnergyCommunityDay,
     async_import_demand_statistics,
     async_import_energy_community_statistics,
@@ -110,16 +111,21 @@ def _split_of(
     return None if split.self_coverage is None and split.grid_leftover is None else split
 
 
-@dataclass
+@dataclass(frozen=True)
 class BackfillProgress:
-    """Tracks backfill service progress for the UI sensor."""
+    """What the Backfill status sensor shows. Replaced as a whole, so the details always belong to the state."""
 
-    state: str = "idle"  # idle, running, writing, completed, failed
+    state: BackfillState = BackfillState.IDLE
     current_chunk: int = 0
     total_chunks: int | None = None
     records_processed: int = 0
     current_date_range: str | None = None
     result_summary: str | None = None
+
+    @property
+    def active(self) -> bool:
+        """Return whether a backfill is under way."""
+        return self.state in (BackfillState.RUNNING, BackfillState.WRITING)
 
 
 def _month_peak(newest: date, demand: Mapping[datetime, float], last: Peak | None) -> Peak | None:
