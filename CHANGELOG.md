@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.6.0](https://github.com/phiilu/netz-noe-smartmeter/compare/v0.5.3...v0.6.0) (2026-12-28)
+
+
+### Features
+
+* the energy community backfill also fills Restnetzbezug for the time before joining ([#94](https://github.com/phiilu/netz-noe-smartmeter/issues/94)) ([@mblamauer](https://github.com/mblamauer)) ([bf3dc23](https://github.com/phiilu/netz-noe-smartmeter/commit/bf3dc230601dc12553db00d911ed27d2869dfcfa))
+
+
+### Bug Fixes
+
+* the backfill no longer skips a year when its request fails ([#95](https://github.com/phiilu/netz-noe-smartmeter/issues/95)) ([@steiner-dominik](https://github.com/steiner-dominik)) ([d561042](https://github.com/phiilu/netz-noe-smartmeter/commit/d5610421c2d4945ba4731d305dd90209ad867ceb))
+* the backfill status no longer gets stuck on running ([#90](https://github.com/phiilu/netz-noe-smartmeter/issues/90)) ([@phiilu](https://github.com/phiilu)) ([47c6b70](https://github.com/phiilu/netz-noe-smartmeter/commit/47c6b701f4325f483c7d41391bc21d0f57b84e1b))
+* the backfill status no longer says failed when everything was written ([#92](https://github.com/phiilu/netz-noe-smartmeter/issues/92)) ([@phiilu](https://github.com/phiilu)) ([43b3319](https://github.com/phiilu/netz-noe-smartmeter/commit/43b331959c7c18041f1915452f88bbff86f09e0b))
+* the portal is asked less often while it limits requests or is under maintenance ([#89](https://github.com/phiilu/netz-noe-smartmeter/issues/89)) ([@phiilu](https://github.com/phiilu)) ([2c5efab](https://github.com/phiilu/netz-noe-smartmeter/commit/2c5efab68dacb33076c96953840f78aceae2df84))
+
 ## [0.5.3](https://github.com/phiilu/netz-noe-smartmeter/compare/v0.5.2...v0.5.3) (2026-12-26)
 
 
