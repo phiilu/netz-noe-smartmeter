@@ -871,13 +871,13 @@ async def _energy_community_backfill_days(
     split, or to start_year. The current year has none yet in its first days.
     If there are days to fetch, the months without a split are looked up
     further back, down to oldest_year.
-    Like the year detection of the consumption backfill, a failed login or
-    maintenance aborts; other errors are retried and then raise.
+    A failed login or maintenance aborts. Other errors are retried and then
+    raise, except in the years further back.
     """
     days: list[date] = []
     months_without_split: set[date] = set()
     year = today.year
-    for year in range(today.year, max(start_year or EARLIEST_DATA_YEAR, EARLIEST_DATA_YEAR) - 1, -1):
+    for year in range(today.year, max(start_year or 0, EARLIEST_DATA_YEAR) - 1, -1):
         if (response := await _fetch_year(api, meter_id, year)) is None:
             raise NetzNoeApiError("Energy community backfill failed to find the months with data")
         with_split, without_split = _months_by_split(year, response)
