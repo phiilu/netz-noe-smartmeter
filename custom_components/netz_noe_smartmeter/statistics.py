@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import calendar
 import logging
 import math
 from collections import Counter
@@ -40,10 +39,11 @@ from .api import (
     NetzNoeLoginError,
     NetzNoeMaintenanceError,
     RawRecord,
+    YearResponse,
     energy_community_values,
 )
 from .const import CONF_STATISTIC_ID, DOMAIN, NetzNoeConfigData
-from .demand import demand_from_raw, hour_start, hourly_demand, slot_start
+from .demand import demand_from_raw, hour_start, hourly_demand, period_bounds, slot_start
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -519,20 +519,14 @@ async def _detect_earliest_data(
     skipping the year would leave its data out of the backfill.
     """
     for year in range(EARLIEST_DATA_YEAR, dt_util.now().date().year + 1):
-        year_data = await _fetch_with_retries(
-            partial(api.get_year, meter_id, year, record_shape=False),
-            f"year {year}",
-            fatal=(NetzNoeLoginError, NetzNoeMaintenanceError),
-        )
-        if year_data is None:
+        if (response := await _fetch_year(api, meter_id, year)) is None:
             raise NetzNoeApiError(
                 f"Looking for the earliest data failed for {year} after {BACKFILL_CHUNK_MAX_RETRIES} retries;"
                 + " set start_year to skip the search"
             )
-        monthly = year_data.get("values") or []
-        for month_idx, val in enumerate(monthly):
-            if val is not None and val > 0:
-                return year, month_idx + 1
+        for month, value in enumerate(response.get("values") or [], start=1):
+            if value is not None and value > 0:
+                return year, month
         await asyncio.sleep(BACKFILL_DELAY_SECONDS)
     return None
 
@@ -565,6 +559,15 @@ async def _fetch_with_retries[T](
         if attempt < BACKFILL_CHUNK_MAX_RETRIES:
             await asyncio.sleep(delay)
     return None
+
+
+async def _fetch_year(api: NetzNoeApi, meter_id: str, year: int) -> YearResponse | None:
+    """Return the Year response, or None if the request keeps failing; a failed login or maintenance raises."""
+    return await _fetch_with_retries(
+        partial(api.get_year, meter_id, year, record_shape=False),
+        f"year {year}",
+        fatal=(NetzNoeLoginError, NetzNoeMaintenanceError),
+    )
 
 
 async def _async_recorder_caught_up(hass: HomeAssistant) -> None:
@@ -841,6 +844,24 @@ async def async_backfill_demand_statistics(
     )
 
 
+def _months_by_split(year: int, response: YearResponse) -> tuple[list[date], set[date]]:
+    """Return the first days of the months with a split, and of those with consumption but no split.
+
+    A month with a consumption of zero counts as one the portal has nothing for.
+    """
+    split = energy_community_values(response)
+    consumption = response.get("values") or []
+    with_split: list[date] = []
+    without_split: set[date] = set()
+    for number in range(1, 13):
+        month = date(year, number, 1)
+        if any(value is not None for series in split for value in series[number - 1 : number]):
+            with_split.append(month)
+        elif any(consumption[number - 1 : number]):
+            without_split.add(month)
+    return with_split, without_split
+
+
 async def _energy_community_backfill_days(
     api: NetzNoeApi, meter_id: str, today: date, start_year: int | None, oldest_year: int
 ) -> tuple[list[date], set[date]]:
@@ -848,53 +869,43 @@ async def _energy_community_backfill_days(
 
     Walks back the Year endpoint from the current year until a year has no
     split, or to start_year. The current year has none yet in its first days.
-    It goes on down to oldest_year only to find the months without a split; a
-    year it cannot get ends that, leaving the earlier months out. A month
-    with a consumption of zero counts as one the portal has nothing for.
-    Like the year detection of the consumption backfill, a failed login or
-    maintenance aborts; other errors are retried and then raise.
+    If there are days to fetch, the months without a split are looked up
+    further back, down to oldest_year.
+    A failed login or maintenance aborts. Other errors are retried and then
+    raise, except in the years further back.
     """
     days: list[date] = []
     months_without_split: set[date] = set()
-    if start_year is not None and start_year > today.year:
-        return days, months_without_split
-    collecting = True
-    for year in range(today.year, EARLIEST_DATA_YEAR - 1, -1):
-        collecting = collecting and year >= (start_year or EARLIEST_DATA_YEAR)
-        if not collecting and year < oldest_year:
-            break
-        response = await _fetch_with_retries(
-            partial(api.get_year, meter_id, year, record_shape=False),
-            f"energy community year {year}",
-            fatal=(NetzNoeLoginError, NetzNoeMaintenanceError),
-        )
-        if response is None:
-            if collecting:
-                raise NetzNoeApiError("Energy community backfill failed to find the months with data")
-            break
-        values = energy_community_values(response)
-        months = [
-            month
-            for month in range(1, 13)
-            if any(value is not None for series in values for value in series[month - 1 : month])
+    year = today.year
+    for year in range(today.year, max(start_year or 0, EARLIEST_DATA_YEAR) - 1, -1):
+        if (response := await _fetch_year(api, meter_id, year)) is None:
+            raise NetzNoeApiError("Energy community backfill failed to find the months with data")
+        with_split, without_split = _months_by_split(year, response)
+        months_without_split |= without_split
+        days[:0] = [
+            day for month in with_split for day in _days_between(*period_bounds("month", month, month)) if day < today
         ]
-        consumption = response.get("values") or []
-        months_without_split.update(
-            date(year, month, 1)
-            for month in range(1, 13)
-            if month not in months and any(consumption[month - 1 : month])
-        )
-        if not months and year < today.year:
-            collecting = False
-        if collecting:
-            days[:0] = [
-                day
-                for month in months
-                for day in (date(year, month, number) for number in range(1, calendar.monthrange(year, month)[1] + 1))
-                if day < today
-            ]
         await asyncio.sleep(BACKFILL_DELAY_SECONDS)
+        if not with_split and year < today.year:
+            break
+    if days:
+        months_without_split |= await _months_without_split_before(api, meter_id, year, oldest_year)
     return days, months_without_split
+
+
+async def _months_without_split_before(api: NetzNoeApi, meter_id: str, year: int, oldest_year: int) -> set[date]:
+    """Return the months with consumption but no split in the years before year, down to oldest_year.
+
+    A year the portal keeps failing for ends the search, leaving the earlier months out.
+    """
+    months: set[date] = set()
+    for earlier in range(year - 1, max(oldest_year, EARLIEST_DATA_YEAR) - 1, -1):
+        if (response := await _fetch_year(api, meter_id, earlier)) is None:
+            break
+        _, without_split = _months_by_split(earlier, response)
+        months |= without_split
+        await asyncio.sleep(BACKFILL_DELAY_SECONDS)
+    return months
 
 
 def _hours_before_joining(

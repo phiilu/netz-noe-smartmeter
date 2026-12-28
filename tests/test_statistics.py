@@ -1523,6 +1523,21 @@ async def test_backfill_energy_community_year_error_below_the_fetched_years(
     assert await _hourly_changes(hass, GRID_LEFTOVER_ID) == [2.0] * 33 * 24
 
 
+async def test_backfill_energy_community_without_split_does_not_look_further_back(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """Test a meter without a split costs no Year requests for its older consumption."""
+    freezer.move_to("2026-02-03 12:00:00-08:00")
+    await _seed_consumption(hass, _local_hour(date(2023, 6, 1)), 2)
+    api = _ec_backfill_api({})
+
+    with patch(PATCH_SLEEP, new_callable=AsyncMock):
+        result = await async_backfill_energy_community_statistics(hass, api, "meter1")
+
+    assert result == {"error": "No energy community data found"}
+    assert [call.args[1] for call in api.get_year.await_args_list] == [2026, 2025]
+
+
 async def test_backfill_energy_community_then_poll(hass: HomeAssistant, freezer: FrozenDateTimeFactory) -> None:
     """Test the poll after a backfill that copied hours continues its sum."""
     freezer.move_to("2026-01-07 12:00:00-08:00")
