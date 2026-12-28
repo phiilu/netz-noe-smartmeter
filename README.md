@@ -74,7 +74,7 @@ Meters in an energy community get two more sensors per period, from the first up
 
 Together they are the consumption; with several communities the share is their total. Netz NÖ publishes the share later than the consumption, so these sensors can stay a day behind.
 
-For the Energy dashboard, add the statistics `<entry title> Eigendeckung` and `<entry title> Restnetzbezug` as grid consumption **instead of** the meter's statistic. Backfill them with `statistic: energy_community`. That also fills `Restnetzbezug` for the time before the meter joined from the consumption statistic, so the Energy dashboard has one continuous history. Run the consumption backfill first.
+For the Energy dashboard, add the statistics `<entry title> Eigendeckung` and `<entry title> Restnetzbezug` as grid consumption **instead of** the meter's statistic. Backfill them with `statistic: energy_community`. That also fills `Restnetzbezug` for the time before the meter joined from the consumption statistic, so the Energy dashboard has one continuous history. Run the consumption backfill first. The last five days are left out, because their split can still arrive; a later run adds them.
 
 ## Peak demand
 
