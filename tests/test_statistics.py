@@ -414,68 +414,46 @@ async def test_detect_earliest_data_not_found(
     assert result is None
 
 
-async def test_detect_earliest_data_rate_limit_backs_off(
-    freezer: FrozenDateTimeFactory,
-) -> None:
-    """Test that 429 rate limit triggers exponential backoff and retries."""
+@pytest.mark.parametrize(
+    "error", [NetzNoeRateLimitError("429"), NetzNoeApiError("timeout")], ids=["rate_limit", "api_error"]
+)
+async def test_detect_earliest_data_retries_the_year(freezer: FrozenDateTimeFactory, error: NetzNoeApiError) -> None:
+    """Test a year whose request fails once is asked again, not taken for a year without data."""
+    freezer.move_to(datetime(2017, 6, 1, 12, tzinfo=dt_util.get_default_time_zone()))
     api = MagicMock()
-    call_count = 0
+    api.get_year = AsyncMock(side_effect=[error, {"values": [None, 1.0] + [None] * 10}])
 
-    async def _get_year(meter_id: str, year: int, *, record_shape: bool = True) -> dict:
-        nonlocal call_count
-        call_count += 1
-        if year == 2015:
-            raise NetzNoeRateLimitError("429")
-        return {"values": [1.0] + [None] * 11}
-
-    api.get_year = AsyncMock(side_effect=_get_year)
-
-    sleep_delays: list[float] = []
-
-    async def _capture_sleep(delay: float) -> None:
-        sleep_delays.append(delay)
-
-    with (
-        patch(
-            "custom_components.netz_noe_smartmeter.statistics.asyncio.sleep",
-            side_effect=_capture_sleep,
-        ),
-    ):
-        freezer.move_to(datetime(2017, 6, 1, 12, tzinfo=dt_util.get_default_time_zone()))
+    with patch(PATCH_SLEEP, new_callable=AsyncMock) as mock_sleep:
         result = await _detect_earliest_data(api, "meter1")
 
-    # Should still find data in 2016 after the 2015 rate limit
-    assert result == (2016, 1)
-    # After rate limit on 2015, delay should double (3 -> 6)
-    assert 6 in sleep_delays
+    assert result == (2015, 2)
+    assert [call.args[1] for call in api.get_year.await_args_list] == [2015, 2015]
+    mock_sleep.assert_awaited_once_with(6)
 
 
-async def test_detect_earliest_data_api_error_skips(
-    freezer: FrozenDateTimeFactory,
-) -> None:
-    """Test that API errors for individual years are skipped."""
+async def test_backfill_auto_detect_year_keeps_failing(freezer: FrozenDateTimeFactory, hass: HomeAssistant) -> None:
+    """Test a year that keeps failing fails the backfill instead of leaving out its data."""
+    freezer.move_to(datetime(2017, 6, 1, 12, tzinfo=dt_util.get_default_time_zone()))
+
+    async def _get_year(_meter_id: str, year: int, *, record_shape: bool = True) -> dict:
+        if year == 2016:
+            raise NetzNoeApiError("API error 500")
+        return {"values": [None if year < 2016 else 1.0] * 12}
+
     api = MagicMock()
-    call_count = 0
-
-    async def _get_year(meter_id: str, year: int, *, record_shape: bool = True) -> dict:
-        nonlocal call_count
-        call_count += 1
-        if year == 2015:
-            raise NetzNoeApiError("timeout")
-        return {"values": [1.0] + [None] * 11}
-
     api.get_year = AsyncMock(side_effect=_get_year)
+    api.get_raw = AsyncMock()
 
     with (
-        patch(
-            "custom_components.netz_noe_smartmeter.statistics.asyncio.sleep",
-            new_callable=AsyncMock,
-        ),
+        patch(PATCH_SLEEP, new_callable=AsyncMock),
+        patch(PATCH_ADD_STATS) as mock_add,
+        pytest.raises(NetzNoeApiError, match="failed for 2016 after 3 retries; set start_year"),
     ):
-        freezer.move_to(datetime(2017, 6, 1, 12, tzinfo=dt_util.get_default_time_zone()))
-        result = await _detect_earliest_data(api, "meter1")
+        _ = await async_backfill_statistics(hass, api, "meter1")
 
-    assert result == (2016, 1)
+    assert [call.args[1] for call in api.get_year.await_args_list] == [2015, 2016, 2016, 2016]
+    api.get_raw.assert_not_awaited()
+    mock_add.assert_not_called()
 
 
 @pytest.mark.parametrize(
