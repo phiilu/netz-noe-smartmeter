@@ -8,7 +8,7 @@ import logging
 import math
 from collections import Counter
 from collections.abc import Awaitable, Callable, Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from enum import StrEnum
@@ -88,6 +88,7 @@ class EnergyCommunityBackfillResult(TypedDict, total=False):
 
     error: str
     total_entries: int
+    hours_before_joining: int
     days_fetched: int
     self_coverage_kwh: float
     grid_leftover_kwh: float
@@ -877,6 +878,16 @@ async def _energy_community_backfill_days(
     return days
 
 
+async def _async_hours_before_joining(hass: HomeAssistant, meter_id: str, first_split: datetime) -> list[StatisticData]:
+    """Return the consumption statistic's stored hours before first_split, all of it remaining grid consumption."""
+    stored = await _async_stored_hours(hass, _build_metadata(hass, meter_id)["statistic_id"])
+    return [
+        StatisticData(start=start, state=float(row.get("state") or 0))
+        for start, row in stored.items()
+        if start < first_split
+    ]
+
+
 async def async_backfill_energy_community_statistics(
     hass: HomeAssistant,
     api: NetzNoeApi,
@@ -888,6 +899,9 @@ async def async_backfill_energy_community_statistics(
 
     Only the Day endpoint has the 15-min split, so this makes one request per
     day of the months the Year endpoint shows a split for, up to yesterday.
+    Before the meter joined, all of its consumption was remaining grid
+    consumption, so the grid leftover statistic also gets the consumption
+    statistic's hours from before the first split.
     progress_callback gets (state, day number, number of days, 15-min values
     so far, day).
     """
@@ -919,17 +933,28 @@ async def async_backfill_energy_community_statistics(
 
     if progress_callback:
         progress_callback(BackfillState.WRITING, len(days), len(days), values, "Writing statistics")
-    if error := await _async_write_backfill(
-        hass,
-        [
-            _backfilled_energy(meta, intervals[series.key])
-            for series, meta in zip(ENERGY_COMMUNITY_SERIES, metadata, strict=True)
-        ],
-    ):
+    backfilled = {
+        series.key: _backfilled_energy(meta, intervals[series.key])
+        for series, meta in zip(ENERGY_COMMUNITY_SERIES, metadata, strict=True)
+    }
+    # The portal keeps about three years, so the first split can be a stored hour it no longer returns. The self
+    # coverage statistic has it: unlike the grid leftover, it never gets the hours from before joining.
+    stored_split = await _async_stored_hours(hass, backfilled["self_coverage"].metadata["statistic_id"])
+    before_joining = await _async_hours_before_joining(hass, meter_id, min([hours[0], *stored_split]))
+    grid_leftover = backfilled["grid_leftover"]
+    backfilled["grid_leftover"] = replace(grid_leftover, rows=before_joining + grid_leftover.rows)
+    if error := await _async_write_backfill(hass, list(backfilled.values())):
         return EnergyCommunityBackfillResult(error=error)
-    _LOGGER.info("Energy community backfill complete: %d hours (%s to %s)", len(hours), hours[0], hours[-1])
+    _LOGGER.info(
+        "Energy community backfill complete: %d hours (%s to %s), %d hours before joining from the consumption",
+        len(hours),
+        hours[0],
+        hours[-1],
+        len(before_joining),
+    )
     return EnergyCommunityBackfillResult(
         total_entries=len(hours),
+        hours_before_joining=len(before_joining),
         days_fetched=len(days),
         self_coverage_kwh=round(float(sum(hourly["self_coverage"].values())), 3),
         grid_leftover_kwh=round(float(sum(hourly["grid_leftover"].values())), 3),

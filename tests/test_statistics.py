@@ -1197,6 +1197,7 @@ async def test_backfill_energy_community(hass: HomeAssistant, freezer: FrozenDat
     assert all(call.kwargs == {"record_shape": False} for call in api.get_day.await_args_list)
     assert result == {
         "total_entries": 64 * 24,
+        "hours_before_joining": 0,
         "days_fetched": 64,
         "self_coverage_kwh": 64 * 24.0,
         "grid_leftover_kwh": 64 * 48.0,
@@ -1313,9 +1314,10 @@ async def test_backfill_energy_community_recorder_timeout(hass: HomeAssistant, f
     with (
         patch(PATCH_SLEEP, new_callable=AsyncMock),
         patch(PATCH_ADD_STATS) as mock_add,
-        patch(PATCH_GET_INSTANCE),
+        patch(PATCH_GET_INSTANCE) as mock_inst,
         patch("custom_components.netz_noe_smartmeter.statistics.BACKFILL_RECORDER_TIMEOUT_SECONDS", 0),
     ):
+        mock_inst.return_value.async_add_executor_job = AsyncMock(return_value={})
         result = await async_backfill_energy_community_statistics(hass, api, "meter1")
 
     assert result == {"error": RECORDER_TIMEOUT_ERROR}
@@ -1351,6 +1353,78 @@ async def _hourly_changes(hass: HomeAssistant, statistic_id: str) -> list[float]
         statistics_during_period, hass, datetime(2025, 1, 1, tzinfo=UTC), None, {statistic_id}, "hour", None, {"change"}
     )
     return [cast(float, row["change"]) for row in rows[statistic_id]]
+
+
+async def _seed_consumption(hass: HomeAssistant, first: datetime, hours: int) -> None:
+    """Store 3 kWh for each of hours hours of the consumption statistic from first on."""
+    rows = [
+        StatisticData(start=first + timedelta(hours=hour), state=3.0, sum=3.0 * (hour + 1)) for hour in range(hours)
+    ]
+    async_add_external_statistics(hass, _build_metadata(hass, "meter1"), rows)
+    await async_wait_recording_done(hass)
+
+
+async def test_backfill_energy_community_copies_consumption_from_before_joining(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """Test the hours before the first split go from the consumption to Restnetzbezug, not to Eigendeckung."""
+    freezer.move_to("2026-01-02 12:00:00-08:00")
+    split_start = _local_midnight_utc(date(2026, 1, 1))
+    await _seed_consumption(hass, split_start - timedelta(hours=10), 10 + 30)
+
+    with patch(PATCH_SLEEP, new_callable=AsyncMock):
+        result = await async_backfill_energy_community_statistics(
+            hass, _ec_backfill_api({2026: _year_response(1)}), "meter1"
+        )
+
+    assert result.get("hours_before_joining") == 10
+    assert result.get("total_entries") == 24
+    assert await _hourly_changes(hass, GRID_LEFTOVER_ID) == [3.0] * 10 + [2.0] * 24
+    assert await _hourly_changes(hass, SELF_COVERAGE_ID) == [1.0] * 24
+
+
+async def test_backfill_energy_community_keeps_stored_split_hours_older_than_the_portal(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """Test no consumption is copied over or after hours that already have a split."""
+    freezer.move_to("2026-01-02 12:00:00-08:00")
+    older = _local_midnight_utc(date(2025, 6, 1))
+    for meta in _energy_community_metadata(hass, "meter1"):
+        async_add_external_statistics(hass, meta, [StatisticData(start=older, state=7.0, sum=7.0)])
+    await _seed_consumption(hass, older - timedelta(hours=2), 5)
+
+    with patch(PATCH_SLEEP, new_callable=AsyncMock):
+        result = await async_backfill_energy_community_statistics(
+            hass, _ec_backfill_api({2026: _year_response(1)}), "meter1"
+        )
+
+    assert result.get("hours_before_joining") == 2
+    assert await _hourly_changes(hass, GRID_LEFTOVER_ID) == [3.0, 3.0, 7.0] + [2.0] * 24
+    assert await _hourly_changes(hass, SELF_COVERAGE_ID) == [7.0] + [1.0] * 24
+
+
+async def test_backfill_energy_community_twice_copies_the_same_hours(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """Test a second run changes nothing, and picks up consumption hours added before the copied ones."""
+    freezer.move_to("2026-01-02 12:00:00-08:00")
+    split_start = _local_midnight_utc(date(2026, 1, 1))
+    await _seed_consumption(hass, split_start - timedelta(hours=4), 4)
+    api = _ec_backfill_api({2026: _year_response(1)})
+
+    with patch(PATCH_SLEEP, new_callable=AsyncMock):
+        _ = await async_backfill_energy_community_statistics(hass, api, "meter1")
+        assert await _hourly_changes(hass, GRID_LEFTOVER_ID) == [3.0] * 4 + [2.0] * 24
+        again = await async_backfill_energy_community_statistics(hass, api, "meter1")
+        assert again.get("hours_before_joining") == 4
+        assert await _hourly_changes(hass, GRID_LEFTOVER_ID) == [3.0] * 4 + [2.0] * 24
+
+        await _seed_consumption(hass, split_start - timedelta(hours=6), 2)
+        later = await async_backfill_energy_community_statistics(hass, api, "meter1")
+
+    assert later.get("hours_before_joining") == 6
+    assert await _hourly_changes(hass, GRID_LEFTOVER_ID) == [3.0] * 6 + [2.0] * 24
+    assert await _hourly_changes(hass, SELF_COVERAGE_ID) == [1.0] * 24
 
 
 async def test_backfill_energy_community_with_a_gap_in_one_series(
