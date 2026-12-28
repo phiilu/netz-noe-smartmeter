@@ -39,7 +39,6 @@ from .api import (
     NetzNoeAuthError,
     NetzNoeLoginError,
     NetzNoeMaintenanceError,
-    NetzNoeRateLimitError,
     RawRecord,
     energy_community_values,
 )
@@ -514,25 +513,26 @@ async def _detect_earliest_data(
 ) -> tuple[int, int] | None:
     """Auto-detect the earliest year/month with data via the Year endpoint.
 
-    Returns (year, month) or None if no data found.
+    Returns (year, month) or None if no data found. A failed login or
+    maintenance aborts; other errors are retried and then raise, because
+    skipping the year would leave its data out of the backfill.
     """
-    delay = BACKFILL_DELAY_SECONDS
     for year in range(EARLIEST_DATA_YEAR, dt_util.now().date().year + 1):
-        try:
-            year_data = await api.get_year(meter_id, year, record_shape=False)
-            monthly = year_data.get("values") or []
-            for month_idx, val in enumerate(monthly):
-                if val is not None and val > 0:
-                    return year, month_idx + 1
-            delay = BACKFILL_DELAY_SECONDS  # reset on success
-        except (NetzNoeLoginError, NetzNoeMaintenanceError):
-            raise
-        except NetzNoeRateLimitError:
-            delay = min(delay * 2, BACKFILL_MAX_DELAY_SECONDS)
-            _LOGGER.warning("Rate limited during auto-detect, backing off %ds", delay)
-        except NetzNoeApiError:
-            pass
-        await asyncio.sleep(delay)
+        year_data = await _fetch_with_retries(
+            partial(api.get_year, meter_id, year, record_shape=False),
+            f"year {year}",
+            fatal=(NetzNoeLoginError, NetzNoeMaintenanceError),
+        )
+        if year_data is None:
+            raise NetzNoeApiError(
+                f"Looking for the earliest data failed for {year} after {BACKFILL_CHUNK_MAX_RETRIES} retries;"
+                + " set start_year to skip the search"
+            )
+        monthly = year_data.get("values") or []
+        for month_idx, val in enumerate(monthly):
+            if val is not None and val > 0:
+                return year, month_idx + 1
+        await asyncio.sleep(BACKFILL_DELAY_SECONDS)
     return None
 
 
