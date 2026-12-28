@@ -8,7 +8,7 @@ import logging
 import math
 from collections import Counter
 from collections.abc import Awaitable, Callable, Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from enum import StrEnum
@@ -88,6 +88,7 @@ class EnergyCommunityBackfillResult(TypedDict, total=False):
 
     error: str
     total_entries: int
+    hours_before_joining: int
     days_fetched: int
     self_coverage_kwh: float
     grid_leftover_kwh: float
@@ -841,40 +842,74 @@ async def async_backfill_demand_statistics(
 
 
 async def _energy_community_backfill_days(
-    api: NetzNoeApi, meter_id: str, today: date, start_year: int | None
-) -> list[date]:
-    """Return the days up to yesterday of the months with an energy community split, oldest first.
+    api: NetzNoeApi, meter_id: str, today: date, start_year: int | None, oldest_year: int
+) -> tuple[list[date], set[date]]:
+    """Return the days up to yesterday of the months with a split, and the months with consumption but no split.
 
     Walks back the Year endpoint from the current year until a year has no
     split, or to start_year. The current year has none yet in its first days.
+    It goes on down to oldest_year only to find the months without a split; a
+    year it cannot get ends that, leaving the earlier months out. A month
+    with a consumption of zero counts as one the portal has nothing for.
     Like the year detection of the consumption backfill, a failed login or
     maintenance aborts; other errors are retried and then raise.
     """
     days: list[date] = []
-    for year in range(today.year, max(start_year or EARLIEST_DATA_YEAR, EARLIEST_DATA_YEAR) - 1, -1):
+    months_without_split: set[date] = set()
+    if start_year is not None and start_year > today.year:
+        return days, months_without_split
+    collecting = True
+    for year in range(today.year, EARLIEST_DATA_YEAR - 1, -1):
+        collecting = collecting and year >= (start_year or EARLIEST_DATA_YEAR)
+        if not collecting and year < oldest_year:
+            break
         response = await _fetch_with_retries(
             partial(api.get_year, meter_id, year, record_shape=False),
             f"energy community year {year}",
             fatal=(NetzNoeLoginError, NetzNoeMaintenanceError),
         )
         if response is None:
-            raise NetzNoeApiError("Energy community backfill failed to find the months with data")
+            if collecting:
+                raise NetzNoeApiError("Energy community backfill failed to find the months with data")
+            break
         values = energy_community_values(response)
         months = [
             month
             for month in range(1, 13)
             if any(value is not None for series in values for value in series[month - 1 : month])
         ]
+        consumption = response.get("values") or []
+        months_without_split.update(
+            date(year, month, 1)
+            for month in range(1, 13)
+            if month not in months and any(consumption[month - 1 : month])
+        )
         if not months and year < today.year:
-            break
-        days[:0] = [
-            day
-            for month in months
-            for day in (date(year, month, number) for number in range(1, calendar.monthrange(year, month)[1] + 1))
-            if day < today
-        ]
+            collecting = False
+        if collecting:
+            days[:0] = [
+                day
+                for month in months
+                for day in (date(year, month, number) for number in range(1, calendar.monthrange(year, month)[1] + 1))
+                if day < today
+            ]
         await asyncio.sleep(BACKFILL_DELAY_SECONDS)
-    return days
+    return days, months_without_split
+
+
+def _hours_before_joining(
+    stored: dict[datetime, StatisticsRow],
+    boundary: datetime,
+    days_without_split: set[date],
+    months_without_split: set[date],
+) -> list[StatisticData]:
+    """Return the stored consumption hours before boundary that the portal shows without a split."""
+    rows: list[StatisticData] = []
+    for start, row in stored.items():
+        local = dt_util.as_local(start).date()
+        if start < boundary and (local in days_without_split or local.replace(day=1) in months_without_split):
+            rows.append(StatisticData(start=start, state=float(row.get("state") or 0)))
+    return rows
 
 
 async def async_backfill_energy_community_statistics(
@@ -888,13 +923,23 @@ async def async_backfill_energy_community_statistics(
 
     Only the Day endpoint has the 15-min split, so this makes one request per
     day of the months the Year endpoint shows a split for, up to yesterday.
+    Before the meter joined, all of its consumption was remaining grid
+    consumption, so the grid leftover statistic also gets the consumption
+    statistic's hours from before the first split. Only hours of a month or
+    day for which the portal shows consumption without a split are copied;
+    what it no longer has, or was not asked about, is not. Neither are the
+    newest days, whose split can still come: a later run copies them.
     progress_callback gets (state, day number, number of days, 15-min values
     so far, day).
     """
     _LOGGER.info("Starting energy community backfill for meter ending in %s", meter_id[-4:])
-    days = await _energy_community_backfill_days(api, meter_id, dt_util.now().date(), start_year)
+    today = dt_util.now().date()
+    stored = await _async_stored_hours(hass, _build_metadata(hass, meter_id)["statistic_id"])
+    oldest_year = dt_util.as_local(min(stored)).year if stored else today.year
+    days, months_without_split = await _energy_community_backfill_days(api, meter_id, today, start_year, oldest_year)
 
     fetched: list[EnergyCommunityDay] = []
+    days_without_split: set[date] = set()
     values = 0
     for number, day in enumerate(days, start=1):
         response = await _fetch_with_retries(partial(api.get_day, meter_id, day, record_shape=False), str(day))
@@ -905,6 +950,8 @@ async def async_backfill_energy_community_statistics(
         if (ec_day := energy_community_day(day, response)) is not None:
             fetched.append(ec_day)
             values += sum(value is not None for value in ec_day.self_coverage)
+        elif any(response.get("meteredValues") or []):
+            days_without_split.add(day)
         if progress_callback:
             progress_callback(BackfillState.RUNNING, number, len(days), values, str(day))
         await asyncio.sleep(BACKFILL_DELAY_SECONDS)
@@ -919,17 +966,31 @@ async def async_backfill_energy_community_statistics(
 
     if progress_callback:
         progress_callback(BackfillState.WRITING, len(days), len(days), values, "Writing statistics")
-    if error := await _async_write_backfill(
-        hass,
-        [
-            _backfilled_energy(meta, intervals[series.key])
-            for series, meta in zip(ENERGY_COMMUNITY_SERIES, metadata, strict=True)
-        ],
-    ):
+    self_coverage, grid_leftover = (
+        _backfilled_energy(meta, intervals[series.key])
+        for series, meta in zip(ENERGY_COMMUNITY_SERIES, metadata, strict=True)
+    )
+    # The portal keeps about three years, so the first split can be a stored hour it no longer returns. The self
+    # coverage statistic has it: unlike the grid leftover, it never gets the hours from before joining.
+    stored_split = await _async_stored_hours(hass, self_coverage.metadata["statistic_id"])
+    # Like for the poll, a day without a split among the newest ones may still get one
+    late = dt_util.as_utc(dt_util.start_of_local_day(today - timedelta(days=ENERGY_COMMUNITY_LATE_DAYS)))
+    before_joining = _hours_before_joining(
+        stored, min([hours[0], late, *stored_split]), days_without_split, months_without_split
+    )
+    grid_leftover = replace(grid_leftover, rows=before_joining + grid_leftover.rows)
+    if error := await _async_write_backfill(hass, [self_coverage, grid_leftover]):
         return EnergyCommunityBackfillResult(error=error)
-    _LOGGER.info("Energy community backfill complete: %d hours (%s to %s)", len(hours), hours[0], hours[-1])
+    _LOGGER.info(
+        "Energy community backfill complete: %d hours (%s to %s), %d hours before joining from the consumption",
+        len(hours),
+        hours[0],
+        hours[-1],
+        len(before_joining),
+    )
     return EnergyCommunityBackfillResult(
         total_entries=len(hours),
+        hours_before_joining=len(before_joining),
         days_fetched=len(days),
         self_coverage_kwh=round(float(sum(hourly["self_coverage"].values())), 3),
         grid_leftover_kwh=round(float(sum(hourly["grid_leftover"].values())), 3),
